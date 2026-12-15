@@ -1201,6 +1201,42 @@ async def test_net_worth_composition_includes_assets(session: AsyncSession, test
 
 
 @pytest.mark.asyncio
+async def test_net_worth_counts_an_investment_account_as_an_asset(
+    session: AsyncSession, test_user, test_workspace: User
+):
+    """An account the user marked as an investment holds part of the
+    portfolio: its money goes under Assets, not Accounts. Net worth does
+    not change, only which side the money is shown on."""
+    checking = await _make_manual_account(session, test_user.id, "Checking")
+    await _add_txn(session, test_user.id, checking.id, 1000, "credit", date.today())
+    invest = await _make_manual_account(session, test_user.id, "Yield Account", acct_type="investment")
+    await _add_txn(session, test_user.id, invest.id, 5000, "credit", date.today())
+
+    report = await get_net_worth_report(session, test_workspace.id, test_user.id, months=1, interval="monthly")
+    breakdowns = {b.key: b.value for b in report.summary.breakdowns}
+    assert breakdowns["accounts"] == pytest.approx(1000.0)
+    assert breakdowns["assets"] == pytest.approx(5000.0)
+    assert report.summary.primary_value == pytest.approx(6000.0)
+    groups = {c.label: c.group for c in report.composition}
+    assert groups["Yield Account"] == "assets"
+    assert groups["Checking"] == "accounts"
+
+
+@pytest.mark.asyncio
+async def test_net_worth_keeps_an_overdrawn_investment_account_as_a_liability(
+    session: AsyncSession, test_user, test_workspace: User
+):
+    """A negative balance is debt whatever the account type."""
+    invest = await _make_manual_account(session, test_user.id, "Overdrawn", acct_type="investment")
+    await _add_txn(session, test_user.id, invest.id, 300, "debit", date.today())
+
+    report = await get_net_worth_report(session, test_workspace.id, test_user.id, months=1, interval="monthly")
+    breakdowns = {b.key: b.value for b in report.summary.breakdowns}
+    assert breakdowns["liabilities"] == pytest.approx(300.0)
+    assert breakdowns["assets"] == pytest.approx(0.0)
+
+
+@pytest.mark.asyncio
 async def test_net_worth_composition_uses_display_name(session: AsyncSession, test_user, test_workspace: User):
     """Composition labels must use display_name when set, falling back to name."""
     acct = await _make_manual_account(session, test_user.id, "Provider Name")

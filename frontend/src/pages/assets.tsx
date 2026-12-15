@@ -19,7 +19,7 @@ import {
 import { Badge } from '@/components/ui/badge'
 import { Skeleton } from '@/components/ui/skeleton'
 import { DatePickerInput } from '@/components/ui/date-picker-input'
-import type { Asset, AssetGroup, AssetTransaction, AssetValue, MarketSymbolMatch, MarketSymbolQuote } from '@/types'
+import type { Asset, AssetGroup, AssetTransaction, AssetValue, InvestmentAccountHolding, MarketSymbolMatch, MarketSymbolQuote } from '@/types'
 import {
   Home,
   Car,
@@ -266,12 +266,25 @@ export default function AssetsPage() {
   // Active Collection filter (issue #105): when a collection is active, scope
   // the Assets page to the assets in its wallets (asset_groups). A collection
   // with no wallets → no assets shown. "All accounts" (null) → show everything.
-  const { activeWalletIds } = useCollectionFilter()
+  const { activeWalletIds, activeAccountIds } = useCollectionFilter()
   const assetsList = useMemo(() => {
     if (!activeWalletIds) return rawAssetsList
     const allowed = new Set(activeWalletIds)
     return (rawAssetsList ?? []).filter((a) => a.group_id && allowed.has(a.group_id))
   }, [rawAssetsList, activeWalletIds])
+
+  // Accounts the user marked as "investment" are holdings too: their balance
+  // counts toward the portfolio and their yield is their return. Under a
+  // collection they follow the collection's accounts, not its wallets.
+  const { data: rawInvestmentAccounts } = useQuery({
+    queryKey: ['investment-accounts'],
+    queryFn: () => assets.investmentAccounts(),
+  })
+  const investmentAccounts = useMemo(() => {
+    if (!activeWalletIds) return rawInvestmentAccounts ?? []
+    const allowed = new Set(activeAccountIds ?? [])
+    return (rawInvestmentAccounts ?? []).filter((a) => allowed.has(a.id))
+  }, [rawInvestmentAccounts, activeWalletIds, activeAccountIds])
 
   const { data: rawPortfolioData } = useQuery({
     queryKey: ['portfolio-trend'],
@@ -288,7 +301,10 @@ export default function AssetsPage() {
   const portfolioData = useMemo(() => {
     if (!activeWalletIds || !rawPortfolioData) return rawPortfolioData
     const allowed = new Set(activeWalletIds)
-    const keptAssets = rawPortfolioData.assets.filter((a) => a.group_id && allowed.has(a.group_id))
+    const allowedAccounts = new Set(activeAccountIds ?? [])
+    const keptAssets = rawPortfolioData.assets.filter((a) =>
+      a.account_id ? allowedAccounts.has(a.account_id) : a.group_id && allowed.has(a.group_id),
+    )
     const keptIds = new Set(keptAssets.map((a) => a.id))
     const trend = rawPortfolioData.trend.map((row) => {
       const next: Record<string, unknown> = { date: (row as { date: unknown }).date }
@@ -305,12 +321,12 @@ export default function AssetsPage() {
     })
     const lastTotal = trend.length ? Number((trend[trend.length - 1] as { _total?: number })._total) || 0 : 0
     return { ...rawPortfolioData, assets: keptAssets, trend, total: lastTotal }
-  }, [rawPortfolioData, activeWalletIds])
+  }, [rawPortfolioData, activeWalletIds, activeAccountIds])
 
   // Publish a snapshot of what's on the Assets page so the global chat
   // (⌘J) can answer "what does this chart mean / what are these
   // wallets?" without needing the user to spell it out.
-  const totalValue = (assetsList ?? []).reduce(
+  const totalValue = [...(assetsList ?? []), ...investmentAccounts].reduce(
     (acc: number, a: { current_value?: number | null }) => acc + Number(a.current_value || 0),
     0,
   )
@@ -507,7 +523,9 @@ export default function AssetsPage() {
   // user's primary currency, so the active rows add up to 100%. Assets with
   // no resolvable FX rate are left out of the denominator (their rows show
   // a dash) instead of being summed at a fake 1:1 rate (issue #574).
-  const portfolioTotalPrimary = getPortfolioTotalPrimary(activeAssets, userCurrency)
+  const portfolioTotalPrimary =
+    getPortfolioTotalPrimary(activeAssets, userCurrency) +
+    getPortfolioTotalPrimary(investmentAccounts, userCurrency)
 
   // Currencies of active assets that cannot be converted to the user's
   // display currency: shown in a page-level banner and kept out of totals.
@@ -922,6 +940,83 @@ export default function AssetsPage() {
     )
   }
 
+  // An account marked as "investment": no units or prices, just its balance
+  // and its yield as the return. Opening it goes to the account, where its
+  // transactions live.
+  function renderInvestmentAccountRow(account: InvestmentAccountHolding) {
+    const config = getTypeConfig('investment')
+    const unconverted = account.currency !== userCurrency && account.current_value_primary == null
+    const pctOfPortfolio = getPortfolioShare(account, portfolioTotalPrimary, userCurrency)
+    const returnPct = account.total_invested ? (account.gain_loss / account.total_invested) * 100 : null
+
+    return (
+      <div key={account.id} className="border-b border-border last:border-b-0">
+        <div
+          className="grid items-center gap-2 px-3 py-3 cursor-pointer hover:bg-muted/20 transition-colors text-sm"
+          style={{ gridTemplateColumns: HOLDINGS_GRID }}
+          onClick={() => navigate(`/accounts/${account.id}`)}
+          title={t('assets.investmentAccountHint')}
+        >
+          {/* Ativo */}
+          <div className="flex items-center gap-2.5 min-w-0">
+            <AssetIcon logoUrl={null} Icon={config.icon} colorClass={config.color} bgClass={config.bg} size={16} tile="w-8 h-8" />
+            <div className="min-w-0">
+              <div className="flex items-center gap-1.5">
+                <span className="font-semibold text-foreground truncate">{account.name}</span>
+                {unconverted && (
+                  <Badge
+                    variant="outline"
+                    className="text-[9px] px-1 py-0 text-amber-600 border-amber-300 bg-amber-50 dark:bg-amber-950/30 gap-0.5 shrink-0"
+                    title={t('assets.noFxRateTitle')}
+                  >
+                    <AlertTriangle size={9} />
+                    {t('assets.noFxRate')}
+                  </Badge>
+                )}
+                {account.connection_id && (
+                  <Badge variant="outline" className="text-[9px] px-1 py-0 text-sky-600 border-sky-200">{t('assets.synced')}</Badge>
+                )}
+              </div>
+              <span className="text-[11px] text-muted-foreground truncate block">{t('assets.investmentAccounts')}</span>
+            </div>
+          </div>
+          {/* Quant. · Preço Médio · Preço Atual */}
+          <div className="text-right text-muted-foreground">—</div>
+          <div className="text-right text-muted-foreground">—</div>
+          <div className="text-right text-muted-foreground">—</div>
+          {/* Rentabilidade */}
+          <div className="text-right tabular-nums">
+            <span className={account.gain_loss >= 0 ? 'text-emerald-600' : 'text-rose-500'}>
+              <span className="block">
+                {account.gain_loss >= 0 ? '+' : ''}{mask(formatCurrency(account.gain_loss, account.currency, locale))}
+              </span>
+              {returnPct != null && (
+                <span className="block text-[10px]">
+                  {returnPct >= 0 ? '+' : ''}{returnPct.toFixed(1)}%
+                </span>
+              )}
+            </span>
+          </div>
+          {/* Saldo */}
+          <div className="text-right tabular-nums">
+            <span className="font-semibold text-foreground">{mask(formatCurrency(account.current_value, account.currency, locale))}</span>
+            {account.current_value_primary != null && account.currency !== userCurrency && (
+              <span className="block text-[10px] text-muted-foreground">{mask(formatCurrency(account.current_value_primary, userCurrency, locale))}</span>
+            )}
+          </div>
+          {/* % carteira */}
+          <div className="text-right tabular-nums text-muted-foreground">
+            {pctOfPortfolio != null ? `${pctOfPortfolio.toFixed(1)}%` : '—'}
+          </div>
+          {/* actions */}
+          <div className="flex items-center justify-end">
+            <ChevronRight size={15} className="text-muted-foreground" />
+          </div>
+        </div>
+      </div>
+    )
+  }
+
   // Column header for a holdings section — same grid template as the rows.
   function renderHoldingsHeader() {
     return (
@@ -1208,6 +1303,21 @@ export default function AssetsPage() {
             </div>
           )}
 
+          {/* Accounts marked as investments */}
+          {investmentAccounts.length > 0 && (
+            <div className="space-y-2">
+              <h3 className="text-xs font-semibold text-muted-foreground uppercase tracking-wider px-1">
+                {t('assets.investmentAccounts')}
+              </h3>
+              <div className="rounded-xl border border-border bg-card shadow-sm overflow-x-auto">
+                <div className="min-w-[720px]">
+                  {renderHoldingsHeader()}
+                  {investmentAccounts.map(renderInvestmentAccountRow)}
+                </div>
+              </div>
+            </div>
+          )}
+
           {/* Sold Assets */}
           {soldAssets.length > 0 && (
             <div className="space-y-2">
@@ -1218,7 +1328,7 @@ export default function AssetsPage() {
             </div>
           )}
 
-          {activeAssets.length === 0 && soldAssets.length === 0 && (
+          {activeAssets.length === 0 && soldAssets.length === 0 && investmentAccounts.length === 0 && (
             <div className="bg-card rounded-xl border border-border shadow-sm overflow-hidden text-center py-16 text-muted-foreground">
               <Package size={32} className="mx-auto mb-2 opacity-50" />
               <p>{t('assets.noAssets')}</p>

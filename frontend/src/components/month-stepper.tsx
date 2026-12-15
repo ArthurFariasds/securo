@@ -14,6 +14,8 @@ interface MonthStepperProps {
   /** Accessible labels for the prev/next buttons. */
   prevLabel?: string
   nextLabel?: string
+  /** Last `"YYYY-MM"` the user can step to; the next button stops there. */
+  max?: string
 }
 
 /**
@@ -21,7 +23,8 @@ interface MonthStepperProps {
  * given month and emits onChange. Wiring (URL/date-range/query) lives in the
  * parent so the stepper stays a single source of truth on top of existing filters.
  */
-export function MonthStepper({ value, onChange, locale = 'pt-BR', prevLabel, nextLabel }: MonthStepperProps) {
+export function MonthStepper({ value, onChange, locale = 'pt-BR', prevLabel, nextLabel, max }: MonthStepperProps) {
+  const atMax = max != null && value >= max
   const [open, setOpen] = useState(false)
   const label = monthLabel(value, locale).replace(/^\w/, (c) => c.toUpperCase())
   const [year, month] = value.split('-').map(Number)
@@ -69,8 +72,9 @@ export function MonthStepper({ value, onChange, locale = 'pt-BR', prevLabel, nex
       <button
         type="button"
         aria-label={nextLabel}
-        className="h-8 w-8 shrink-0 flex items-center justify-center rounded-lg border border-border bg-card text-muted-foreground hover:text-foreground transition-all text-base cursor-pointer"
-        onClick={() => onChange(shiftMonth(value, 1))}
+        disabled={atMax}
+        className="h-8 w-8 shrink-0 flex items-center justify-center rounded-lg border border-border bg-card text-muted-foreground hover:text-foreground transition-all text-base cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:text-muted-foreground"
+        onClick={() => { if (!atMax) onChange(shiftMonth(value, 1)) }}
       >
         &#8250;
       </button>

@@ -2023,6 +2023,56 @@ async def _find_synced_duplicate(
     )
 
 
+_SYNC_REWIND = timedelta(days=14)
+# How far back a still-pending row can pull the fetch window. A pending row
+# older than this (a hold the bank dropped without ever posting it) stops
+# widening every sync forever.
+_PENDING_REWIND_CAP = timedelta(days=120)
+
+
+async def _incremental_since(
+    session: AsyncSession,
+    account_id: uuid.UUID,
+    last_sync_at: Optional[datetime],
+) -> Optional[date]:
+    """The provider ingestion date an incremental sync fetches from.
+
+    Normally the last sync minus a 14-day rewind. A row is fetched again only
+    while its provider `createdAt` is inside the window, and that is the only
+    way a PENDING row learns it POSTED (and which bill it went on). A credit
+    card charge stays pending until its bill closes, often well past 14 days
+    (a Claro Flex charge created on 11-08 posted on 12-02), so with the plain
+    rewind it stayed pending here forever. While the account has pending
+    synced rows, the window reaches back to the oldest of them: its purchase
+    date or the day it was stored, whichever is earlier, since the provider
+    created it no earlier than the purchase and no later than we stored it.
+    """
+    if last_sync_at is None:
+        return None
+    since = last_sync_at.date() - _SYNC_REWIND
+    oldest_date, oldest_stored = (
+        await session.execute(
+            select(func.min(Transaction.date), func.min(Transaction.created_at)).where(
+                Transaction.account_id == account_id,
+                Transaction.source == "sync",
+                Transaction.status == "pending",
+                Transaction.is_ignored == False,  # noqa: E712
+            )
+        )
+    ).one()
+    if oldest_date is None:
+        return since
+    oldest_pending = oldest_date
+    if oldest_stored is not None:
+        if isinstance(oldest_stored, datetime):
+            oldest_stored = oldest_stored.date()
+        oldest_pending = min(oldest_pending, oldest_stored)
+    if oldest_pending < since:
+        floor = last_sync_at.date() - _PENDING_REWIND_CAP
+        since = max(oldest_pending, floor)
+    return since
+
+
 async def _cleanup_phantom_duplicates(
     session: AsyncSession,
     connection_id: uuid.UUID,
@@ -2628,12 +2678,12 @@ async def sync_connection(
             # Fetch and sync transactions. The 14-day rewind is on Pluggy's
             # `createdAt` (when their row was inserted), so it covers two
             # cases: (1) PENDING transactions that POSTED since last sync,
-            # (2) any rows Pluggy ingested late but backdated. Dedup on
-            # external_id below handles overlap cheaply.
-            since = (
-                connection.last_sync_at.date() - timedelta(days=14)
-                if connection.last_sync_at
-                else None
+            # (2) any rows Pluggy ingested late but backdated. It reaches
+            # further back while this account still has pending rows, see
+            # `_incremental_since`. Dedup on external_id below handles
+            # overlap cheaply.
+            since = await _incremental_since(
+                session, account.id, connection.last_sync_at
             )
             transactions_data = await provider.get_transactions(
                 credentials, acc_data.external_id, since, payee_source=payee_source

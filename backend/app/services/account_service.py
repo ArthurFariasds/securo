@@ -40,11 +40,14 @@ from app.services._query_filters import (
     with_category_lines,
 )
 from app.services import loan_schedule, mortgage_service
+from app.services.installment_projection_service import projections_for_window
 from app.services.credit_card_service import (
     apply_effective_date,
+    bill_closing_date,
     cc_cycle_bill_due_dates,
     compute_available_credit,
     get_cycle_dates,
+    unbilled_window_clause,
 )
 from app.services.fx_rate_service import _resolve_rate, stamp_primary_amount
 from app.models.category import Category
@@ -416,6 +419,88 @@ async def get_credit_card_bills(
         .limit(limit)
     )
     return list(result.scalars().all())
+
+
+async def get_credit_card_bills_with_status(
+    session: AsyncSession,
+    account_id: uuid.UUID,
+    workspace_id: uuid.UUID,
+    *,
+    limit: int = 24,
+) -> Optional[list[dict]]:
+    """`get_credit_card_bills`, each bill with its close and what paid it.
+
+    Paid state comes from `bill_status_service`, the same figures the
+    balance forecast uses: a bill is paid by the payments into the card
+    between its close and the next bill's close, the next one being the
+    cycle after the newest bill when the provider has not sent it yet.
+    """
+    from app.services.bill_status_service import add_months, card_bill_statuses
+
+    bills = await get_credit_card_bills(session, account_id, workspace_id, limit=limit)
+    if bills is None or not bills:
+        return bills if bills is None else []
+    account = await get_account(session, account_id, workspace_id)
+    bills_asc = sorted(bills, key=lambda b: b.due_date)
+    statuses = await card_bill_statuses(
+        session, account, workspace_id,
+        through=add_months(bills_asc[-1].due_date, 1), today=app_today(),
+        bills_asc=bills_asc, with_estimated_totals=False,
+    )
+    out = [
+        {
+            "id": s.bill.id,
+            "account_id": s.bill.account_id,
+            "external_id": s.bill.external_id,
+            "due_date": s.bill.due_date,
+            "total_amount": float(s.total),
+            "currency": s.bill.currency,
+            "minimum_payment": float(s.bill.minimum_payment) if s.bill.minimum_payment is not None else None,
+            "closing_date": s.closing_date,
+            "paid_amount": float(s.paid),
+            "is_paid": s.is_paid,
+        }
+        for s in statuses if s.bill is not None
+    ]
+    out.reverse()  # newest due_date first, like get_credit_card_bills
+    return out
+
+
+async def get_credit_card_bill_statuses(
+    session: AsyncSession,
+    account_id: uuid.UUID,
+    workspace_id: uuid.UUID,
+    *,
+    months_ahead: int = 2,
+) -> Optional[list[dict]]:
+    """Every bill of a card with what paid it and what is left, oldest first:
+    the provider's bills and the cycles after them up to ``months_ahead``
+    months from today, estimated (`estimated`, no `bill_id`) until the
+    provider sends them. None when the account is not found."""
+    from app.services.bill_status_service import add_months, card_bill_statuses
+
+    account = await get_account(session, account_id, workspace_id)
+    if account is None:
+        return None
+    if account.type != "credit_card":
+        return []
+    today = app_today()
+    statuses = await card_bill_statuses(
+        session, account, workspace_id, through=add_months(today, months_ahead), today=today,
+    )
+    return [
+        {
+            "bill_id": s.bill.id if s.bill is not None else None,
+            "estimated": s.estimated,
+            "due_date": s.due_date,
+            "closing_date": s.closing_date,
+            "total_amount": float(s.total),
+            "paid_amount": float(s.paid),
+            "remaining_amount": float(s.remaining),
+            "is_paid": s.is_paid,
+        }
+        for s in statuses
+    ]
 
 
 async def get_account(session: AsyncSession, account_id: uuid.UUID, workspace_id: uuid.UUID) -> Optional[Account]:
@@ -1028,6 +1113,15 @@ async def get_account_summary(
             date_from, date_to,
             account.statement_close_day, account.payment_due_day,
         )
+    # The same bill-based rule for the open and future cycles, which ask
+    # for unbilled rows only. Kept apart from `cycle` so the older-debt
+    # split of that path stays as it was.
+    unbilled_cycle = None
+    if explicit_window and bill_id is None and unbilled_only and account.type == "credit_card":
+        unbilled_cycle = cc_cycle_bill_due_dates(
+            date_from, date_to,
+            account.statement_close_day, account.payment_due_day,
+        )
 
     def _membership():
         """Window predicate for these totals: the plain date window, or
@@ -1079,6 +1173,16 @@ async def get_account_summary(
         .scalar_subquery()
     ) if bill_id is not None else None
 
+    def _unlinked_bucketed_here():
+        """Unlinked rows cycle math (or a manual override) already put on
+        the selected bill: their effective_date is its due date. They belong
+        to it whatever window the caller sent; a bill that just closed has
+        its charges still pending and unlinked. Mirrors get_transactions."""
+        return _and(
+            Transaction.bill_id.is_(None),
+            Transaction.effective_date == active_due_subq,
+        )
+
     def _scope(query):
         if bill_id is not None:
             unlinked_in_window = _and(
@@ -1104,26 +1208,21 @@ async def get_account_summary(
                 bucket_date >= date_from,
                 bucket_date <= date_to,
             )
-            return query.where(or_(Transaction.bill_id == bill_id, unlinked_in_window))
+            return query.where(or_(
+                Transaction.bill_id == bill_id,
+                unlinked_in_window,
+                _unlinked_bucketed_here(),
+            ))
         # Cycle-math fallback. Opt-in `unbilled_only` excludes already-billed
         # txs so an in-progress cycle's bar/total doesn't double-count past-
         # bill txs whose date falls in the window (see get_transactions).
         if unbilled_only:
-            # Forward-pointing override catch (issue #162): mirror
-            # get_transactions so the in-progress cycle's totals include
-            # txs whose manual override points past the cycle window.
-            # Without this the tx list and totals diverge — the tx shows
-            # in the list (after the catch in get_transactions) but its
-            # amount drops out of the strip pill / summary card.
-            future_override = _and(
-                Transaction.effective_bill_date.is_not(None),
-                Transaction.effective_bill_date > date_to,
-            )
+            # Mirrors get_transactions (see `unbilled_window_clause`), so
+            # the list and these totals always agree.
             return query.where(
                 Transaction.bill_id.is_(None),
-                or_(
-                    _and(bucket_date >= date_from, bucket_date <= date_to),
-                    future_override,
+                unbilled_window_clause(
+                    bucket_date, date_from, date_to, unbilled_cycle, today,
                 ),
             )
         # Plain cycle-math window: bill-based membership when the window is
@@ -1179,9 +1278,24 @@ async def get_account_summary(
                 _before_window(),
                 # Rows linked to the selected bill belong to it whatever
                 # their date (see `_scope`), so they are not older debt.
-                *([] if bill_id is None else [or_(
-                    Transaction.bill_id.is_(None), Transaction.bill_id != bill_id,
-                )]),
+                *([] if bill_id is None else [
+                    or_(Transaction.bill_id.is_(None), Transaction.bill_id != bill_id),
+                    # NOT _unlinked_bucketed_here(), spelled out so a NULL
+                    # effective_date still counts as older debt.
+                    or_(
+                        Transaction.bill_id.is_not(None),
+                        Transaction.effective_date.is_(None),
+                        Transaction.effective_date != active_due_subq,
+                    ),
+                ]),
+                # A debit opening balance is debt the card already carried
+                # when its history starts. A credit one is the synthetic row
+                # that reconciles a connected card with the provider's
+                # balance, not a repayment of anything: counting it would
+                # shrink the older debt, so paying last cycle's bill would
+                # read as overpaying it and take the difference off this
+                # cycle's total, every cycle.
+                or_(Transaction.source != "opening_balance", Transaction.type == "debit"),
                 Transaction.is_ignored == False,
                 or_(
                     Transaction.category_id.is_(None),
@@ -1192,11 +1306,23 @@ async def get_account_summary(
             )
         )
         prior_debt = max(0.0, -float(prior_result.scalar() or 0))
+        # A payment made once the selected bill has closed pays that bill;
+        # it is not a payment inside its cycle. The window only says so
+        # when the close day matches the bank's, and banks shift the close
+        # around weekends: with the close set to the 25th and the bill
+        # closed on the 24th, paying it on the 24th took its whole total
+        # off and the bill read as empty.
+        payment_cutoff = None
+        if bill_id is not None:
+            selected_bill = await session.get(CreditCardBill, bill_id)
+            if selected_bill is not None and selected_bill.account_id == account.id:
+                payment_cutoff = bill_closing_date(selected_bill, account.statement_close_day)
         paired_payment = and_(
             counts_on_bill(net_payments=True),
             Transaction.type == "credit",
             Transaction.transfer_pair_id.is_not(None),
             Transaction.source != "opening_balance",
+            *([] if payment_cutoff is None else [bucket_date < payment_cutoff]),
         )
         paid_now_result = await session.execute(
             _scope(select(func.coalesce(func.sum(func.abs(effective_amount)), 0)).where(
@@ -1309,6 +1435,15 @@ async def get_account_summary(
     forecast_expenses = float(forecast_expense_result.scalar() or 0) - (
         netted_total - netted_now
     )
+
+    # Parcels of a card purchase the bank has not sent yet are still owed
+    # on the bills ahead, so the bill forecast counts them (see
+    # installment_projection_service).
+    if account.type == "credit_card":
+        projected = await projections_for_window(
+            session, account, date_from, date_to, bill_id,
+        )
+        forecast_expenses += float(sum((p.amount for p in projected), Decimal("0")))
 
     opening_balance = (
         await get_period_opening_balance(session, account, date_from)

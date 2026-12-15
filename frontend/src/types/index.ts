@@ -226,6 +226,47 @@ export interface CreditCardBill {
   total_amount: number
   currency: string
   minimum_payment: number | null
+  /** The day the bill closed (YYYY-MM-DD), when known. */
+  closing_date?: string | null
+  /** Payments into the card between this bill's close and the next one's. */
+  paid_amount?: number
+  /** True once those payments cover the bill total. */
+  is_paid?: boolean
+}
+
+// Where a card bill stands (`/accounts/{id}/bill-statuses`), including the
+// cycles the bank has not sent yet (`estimated`, no `bill_id`).
+export interface CreditCardBillStatus {
+  bill_id: string | null
+  estimated: boolean
+  due_date: string // YYYY-MM-DD
+  closing_date: string | null
+  total_amount: number
+  /** Payments into the card between this bill's close and the next one's. */
+  paid_amount: number
+  remaining_amount: number
+  is_paid: boolean
+}
+
+// A card parcel the bank has not sent yet, forecast from the parcels already
+// on the account. Virtual: no transaction exists behind it.
+export interface ProjectedInstallment {
+  id: string
+  account_id: string
+  source_transaction_id: string
+  description: string
+  amount: number
+  currency: string
+  date: string // YYYY-MM-DD, the day the bank would date it
+  effective_date: string // due date of the bill it is expected on
+  installment_number: number
+  total_installments: number
+  installment_total_amount: number | null
+  installment_purchase_date: string | null
+  category_id: string | null
+  category_name: string | null
+  category_icon: string | null
+  category_color: string | null
 }
 
 export interface Collection {
@@ -758,7 +799,8 @@ export interface RecurringTransaction {
 }
 
 export interface ProjectedTransaction {
-  recurring_id: string
+  /** Null for a projected card parcel (then `installment_id` is set). */
+  recurring_id: string | null
   account_id: string | null
   description: string
   amount: number
@@ -781,6 +823,10 @@ export interface ProjectedTransaction {
     amount: number
     treat_as_transfer: boolean
   }[]
+  /** A card parcel the bank has not sent yet: stable id and which parcel. */
+  installment_id?: string | null
+  installment_number?: number | null
+  total_installments?: number | null
 }
 
 export interface TransactionCalendarItem {
@@ -908,6 +954,16 @@ export interface BalanceHistory {
   comparison: DailyBalance[] | null
   comparison_month: string | null
   comparison_opening_balance: number | null
+}
+
+/** One month of the dashboard balance-over-time chart. `actual` is the real
+ * balance (month end; today for the current month), `projected` the forecast
+ * at month end from the current month on. The current month has both, so the
+ * two lines meet there. */
+export interface BalanceOverTimePoint {
+  month: string // YYYY-MM
+  actual: number | null
+  projected: number | null
 }
 
 export interface Budget {
@@ -1090,6 +1146,19 @@ export interface AssetGroup {
   asset_count: number
   current_value: number
   current_value_primary: number
+}
+
+// An account of type "investment", shown on the Assets page as a holding.
+// `gain_loss` is its yield; `total_invested` is the balance without it.
+export interface InvestmentAccountHolding {
+  id: string
+  name: string
+  currency: string
+  current_value: number
+  current_value_primary: number | null
+  gain_loss: number
+  total_invested: number
+  connection_id: string | null
 }
 
 export interface AssetValue {

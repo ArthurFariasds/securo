@@ -2,7 +2,8 @@ import { useEffect, useRef, useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useDisplayLocale, useDateLocale } from '@/hooks/use-display-locale'
 import { useQuery } from '@tanstack/react-query'
-import { transactions as transactionsApi, dashboard, admin } from '@/lib/api'
+import { accounts as accountsApi, transactions as transactionsApi, dashboard, admin } from '@/lib/api'
+import { getAccountName } from '@/lib/account-utils'
 import { AlertTriangle, Clock, Info, Paperclip, X } from 'lucide-react'
 import { CategoryIcon } from '@/components/category-icon'
 import { TransactionCategoryIcon } from '@/components/category-lines-display'
@@ -39,6 +40,8 @@ type DisplayItem = {
   categoryIcon: string | null
   categoryName: string | null
   categoryColor: string | null
+  /** The account or card the money moved through. */
+  accountName: string | null
   isProjected: boolean
   isPending: boolean
   attachmentCount: number
@@ -97,9 +100,24 @@ export function TransactionDrillDown({
   })
   const isAccrual = accountingModeData?.mode === 'accrual'
 
+  // Every account, closed ones included, so an older purchase on a card
+  // that has since been closed still names it. Same cache as the accounts
+  // page's list.
+  const { data: accountsList } = useQuery({
+    queryKey: ['accounts', 'closed'],
+    queryFn: () => accountsApi.list(true),
+    enabled: !!filter,
+  })
+  const accountNames = useMemo(
+    () => new Map((accountsList ?? []).map((account) => [account.id, getAccountName(account)])),
+    [accountsList],
+  )
+
   // Merge real + projected transactions, filtering projected by drill-down criteria
   const displayItems = useMemo((): DisplayItem[] => {
     const items: DisplayItem[] = []
+    const accountNameOf = (accountId: string | null | undefined) =>
+      (accountId && accountNames.get(accountId)) || null
 
     for (const tx of data?.items ?? []) {
       // A split row listed under one category counts only its part there,
@@ -121,6 +139,7 @@ export function TransactionDrillDown({
         categoryIcon: (matchedLine?.category ?? tx.category)?.icon ?? null,
         categoryName: (matchedLine?.category ?? tx.category)?.name ?? null,
         categoryColor: (matchedLine?.category ?? tx.category)?.color ?? null,
+        accountName: accountNameOf(tx.account_id),
         isProjected: false,
         isPending: tx.status === 'pending',
         attachmentCount: tx.attachment_count ?? 0,
@@ -132,6 +151,10 @@ export function TransactionDrillDown({
     for (const pt of projectedTxs ?? []) {
       // Filter projected txs by drill-down criteria
       if (filter?.type && pt.type !== filter.type) continue
+      // A projected card parcel names which parcel it is, like the bank's own.
+      const description = pt.installment_number != null && pt.total_installments != null
+        ? `${pt.description} ${pt.installment_number}/${pt.total_installments}`
+        : pt.description
       // A split template counts in a category through its part there.
       const parts = pt.has_category_lines ? pt.category_lines ?? [] : []
       // Every part ignored: the template counts nowhere, so it lists nowhere.
@@ -151,8 +174,8 @@ export function TransactionDrillDown({
         if (!share) continue
         const ratio = pt.amount ? share / Math.abs(pt.amount) : 0
         items.push({
-          key: `proj-${pt.recurring_id}-${pt.date}`,
-          description: pt.description,
+          key: `proj-${pt.installment_id ?? pt.recurring_id}-${pt.date}`,
+          description,
           date: pt.date,
           type: pt.type,
           amount: share,
@@ -161,6 +184,7 @@ export function TransactionDrillDown({
           categoryIcon: null,
           categoryName: null,
           categoryColor: null,
+          accountName: accountNameOf(pt.account_id),
           isProjected: true,
           isPending: false,
           attachmentCount: 0,
@@ -173,8 +197,8 @@ export function TransactionDrillDown({
         const share = matchedParts.reduce((sum, part) => sum + part.amount, 0)
         const ratio = pt.amount ? share / Math.abs(pt.amount) : 0
         items.push({
-          key: `proj-${pt.recurring_id}-${pt.date}`,
-          description: pt.description,
+          key: `proj-${pt.installment_id ?? pt.recurring_id}-${pt.date}`,
+          description,
           date: pt.date,
           type: pt.type,
           amount: share,
@@ -183,6 +207,7 @@ export function TransactionDrillDown({
           categoryIcon: matchedParts[0].category_icon,
           categoryName: matchedParts[0].category_name,
           categoryColor: matchedParts[0].category_color,
+          accountName: accountNameOf(pt.account_id),
           isProjected: true,
           isPending: false,
           attachmentCount: 0,
@@ -193,8 +218,8 @@ export function TransactionDrillDown({
       }
 
       items.push({
-        key: `proj-${pt.recurring_id}-${pt.date}`,
-        description: pt.description,
+        key: `proj-${pt.installment_id ?? pt.recurring_id}-${pt.date}`,
+        description,
         date: pt.date,
         type: pt.type,
         amount: pt.amount,
@@ -203,6 +228,7 @@ export function TransactionDrillDown({
         categoryIcon: pt.category_icon,
         categoryName: pt.category_name,
         categoryColor: pt.category_color ?? null,
+        accountName: accountNameOf(pt.account_id),
         isProjected: true,
         isPending: false,
         attachmentCount: 0,
@@ -213,7 +239,7 @@ export function TransactionDrillDown({
 
     items.sort((a, b) => a.date.localeCompare(b.date))
     return items
-  }, [data, projectedTxs, filter])
+  }, [data, projectedTxs, filter, accountNames])
 
   // Close on Escape, unless the key belongs to a dialog opened from the
   // panel (Radix marks the Escape it handled as defaultPrevented).
@@ -353,6 +379,7 @@ export function TransactionDrillDown({
                     <p className="text-xs text-muted-foreground">
                       {new Date(item.date + 'T00:00:00').toLocaleDateString(dateLocale)}
                       {item.categoryName && ` · ${item.categoryName}`}
+                      {item.accountName && ` · ${item.accountName}`}
                       {item.partOf != null && ` · ${t('categoryLines.partOf', {
                         value: mask(formatCurrency(item.partOf, item.currency ?? userCurrency, locale)),
                       })}`}

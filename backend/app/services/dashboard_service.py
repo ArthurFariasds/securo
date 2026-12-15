@@ -32,6 +32,7 @@ from app.services._query_filters import (
     viewer_shared_spending_by_category,
 )
 from app.services import invoice_forecast_service
+from app.services.installment_projection_service import projections_for_period
 from app.services.admin_service import get_credit_card_accounting_mode
 from app.services.recurring_transaction_service import get_occurrences_in_range
 from app.services.asset_service import get_asset_values_at
@@ -465,6 +466,24 @@ async def get_summary(
             projected_monthly_income += amount
         else:
             projected_monthly_expenses += amount
+    # Card parcels the bank has not sent yet, same rule as the category
+    # breakdown so the card and the breakdown agree.
+    installment_projections = await projections_for_period(
+        session, workspace_id, month_start, month_end, accounting_mode, account_ids,
+    )
+    installment_fractions = (
+        {} if filtered
+        else await forecast_owner_share_fractions(
+            session, user_id, [source for _, source in installment_projections],
+        )
+    )
+    for projection, source in installment_projections:
+        pnl_ratio = user_pnl_ratio(source)
+        if not pnl_ratio:
+            continue
+        projected_monthly_expenses += float(
+            abs(projection.amount) * pnl_ratio
+        ) * float(installment_fractions.get(source.id, 1))
 
     # Account count — the active collection's accounts when filtered, else all
     # accounts in this workspace (manual + bank-connected).
@@ -520,6 +539,18 @@ async def get_summary(
     for currency, amount in assets_value.items():
         total_balance[currency] = total_balance.get(currency, 0.0) + amount
         projected_balance[currency] = projected_balance.get(currency, 0.0) + amount
+
+    # Accounts marked as investments are invested money too. Their balance
+    # is already in total_balance as an account, so they join the invested
+    # figure only, after the loop above.
+    from app.services.investment_account_service import get_investment_account_values_at
+
+    invested_accounts, invested_accounts_primary = await get_investment_account_values_at(
+        session, workspace_id, cutoff, primary_currency, account_ids
+    )
+    for currency, amount in invested_accounts.items():
+        assets_value[currency] = assets_value.get(currency, 0.0) + amount
+    assets_value_primary += invested_accounts_primary
 
     # Convert totals to primary currency. A currency bucket without a real
     # rate stays at its native amount and sets the flag, so the estimate is
@@ -668,6 +699,17 @@ async def get_summary(
             projected_income_primary += float(forecast_converted)
         else:
             projected_expenses_primary += float(forecast_converted)
+    for projection, source in installment_projections:
+        pnl_ratio = user_pnl_ratio(source)
+        if not pnl_ratio:
+            continue
+        installment_converted, _ = await convert(
+            session, abs(projection.amount), projection.currency, primary_currency,
+        )
+        projected_expenses_primary += float(
+            abs(installment_converted * pnl_ratio)
+            * installment_fractions.get(source.id, 1)
+        )
 
     # Aggregate the user's net pending balance across all groups they
     # participate in. We reuse the group balance computation so partial
@@ -975,6 +1017,45 @@ async def get_spending_by_category(
                 )
                 spending_map[cat_id] = {**info, "total": 0.0, "projected": projected_amount}
 
+    # Card parcels the bank has not sent yet (virtual, see
+    # installment_projection_service) are forecast spending of the month their
+    # bill falls in, under the category of the parcel they were projected from.
+    # Once the real parcel arrives it replaces the projection above.
+    installment_projections = await projections_for_period(
+        session, workspace_id, month_start, month_end, accounting_mode, account_ids,
+    )
+    installment_fractions = (
+        {} if filtered
+        else await forecast_owner_share_fractions(
+            session, user_id, [source for _, source in installment_projections],
+        )
+    )
+    for projection, source in installment_projections:
+        parts = user_pnl_parts(source)
+        if not parts:
+            continue
+        amount, _ = await convert(
+            session, abs(projection.amount), projection.currency, primary_currency,
+        )
+        share = float(installment_fractions.get(source.id, 1))
+        for part_category_id, category, ratio in parts:
+            cat_id = str(part_category_id) if part_category_id else None
+            if cat_id and cat_id not in cat_cache:
+                cat_cache[cat_id] = {
+                    "name": category.name if category else "Sem categoria",
+                    "icon": category.icon if category else "circle-help",
+                    "color": category.color if category else "#6B7280",
+                }
+            projected_amount = float(amount * ratio) * share
+            if cat_id in spending_map:
+                spending_map[cat_id]["projected"] += projected_amount
+            else:
+                info = cat_cache.get(
+                    cat_id,
+                    {"name": "Sem categoria", "icon": "circle-help", "color": "#6B7280"},
+                )
+                spending_map[cat_id] = {**info, "total": 0.0, "projected": projected_amount}
+
     # `total` stays posted-only so the breakdown adds up to the expenses card,
     # which is also posted-only. The forecast rides along in `projected_total`
     # (actual + forecast) for callers that want the same split the card shows.
@@ -1136,7 +1217,8 @@ async def get_projected_transactions(
     to_date: Optional[date] = None,
 ) -> list[ProjectedTransaction]:
     """Return virtual recurring transaction projections for a month,
-    enriched with description and category info for display.
+    enriched with description and category info for display. Without
+    `account_id`, projected card parcels are listed too.
 
     A date range is inclusive at the API boundary. It is useful for Account
     Detail, while the month argument remains the compact dashboard contract.
@@ -1268,7 +1350,90 @@ async def get_projected_transactions(
                 ],
             ))
 
+    # Card parcels the bank has not sent yet, for the workspace-wide views
+    # (home list and its drill-downs). Account Detail lists them through
+    # /accounts/{id}/projected-installments, so the account-scoped call
+    # leaves them out rather than listing them twice.
+    if account_id is None:
+        projections.extend(await _installment_projected_transactions(
+            session, workspace_id, range_start, range_end, primary_currency,
+        ))
+
     return projections
+
+
+async def _installment_projected_transactions(
+    session: AsyncSession,
+    workspace_id: uuid.UUID,
+    range_start: date,
+    range_end: date,
+    primary_currency: str,
+) -> list[ProjectedTransaction]:
+    """Projected card parcels as list rows, dated on the day they are
+    bucketed by (the bill's due date in accrual mode), so they land in the
+    same month the spending totals count them."""
+    accounting_mode = await get_credit_card_accounting_mode(session)
+    pairs = await projections_for_period(
+        session, workspace_id, range_start, range_end, accounting_mode,
+    )
+    rows: list[ProjectedTransaction] = []
+    for projection, source in pairs:
+        category = source.category
+        if category is not None and category.is_ignored:
+            continue
+        amount = abs(projection.amount)
+        amount_primary = None
+        if projection.currency == primary_currency:
+            amount_primary = float(amount)
+        else:
+            rate = await _resolve_rate(session, projection.currency, primary_currency)
+            if rate is not None:
+                amount_primary = float((amount * rate).quantize(Decimal("0.01")))
+        bucket = (
+            projection.effective_date
+            if source.effective_bill_date is not None or accounting_mode == "accrual"
+            else projection.date
+        )
+        # A split purchase splits each parcel in the same proportions.
+        source_total = abs(Decimal(str(source.amount)))
+        lines = (
+            source.category_lines
+            if source.has_category_lines and source_total else []
+        )
+        rows.append(ProjectedTransaction(
+            recurring_id=None,
+            installment_id=projection.id,
+            installment_number=projection.installment_number,
+            total_installments=projection.total_installments,
+            account_id=str(projection.account_id),
+            description=projection.description,
+            amount=float(amount),
+            amount_primary=amount_primary,
+            currency=projection.currency,
+            type="debit",
+            date=bucket.isoformat(),
+            category_id=str(source.category_id) if source.category_id else None,
+            category_name=category.name if category else None,
+            category_icon=category.icon if category else None,
+            category_color=category.color if category else None,
+            category_treat_as_transfer=bool(category and category.treat_as_transfer),
+            has_category_lines=bool(lines),
+            category_lines=[
+                ProjectedCategoryLine(
+                    category_id=str(line.category_id),
+                    category_name=line.category.name if line.category else None,
+                    category_icon=line.category.icon if line.category else None,
+                    category_color=line.category.color if line.category else None,
+                    amount=float(
+                        (Decimal(str(line.amount)) * amount / source_total).quantize(Decimal("0.01"))
+                    ),
+                    treat_as_transfer=bool(line.category and line.category.treat_as_transfer),
+                )
+                for line in lines
+                if not (line.category and line.category.is_ignored)
+            ],
+        ))
+    return rows
 
 
 def _signed_balance_expr(account_currency: str = ""):

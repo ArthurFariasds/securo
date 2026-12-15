@@ -143,14 +143,14 @@ export function largestLineCategoryId(lines: TransactionCategoryLine[]): string 
  * same badge and parts list render for it. Null when the template is not split.
  */
 export function projectedSplitSource(
-  pt: Pick<ProjectedTransaction, 'recurring_id' | 'currency' | 'has_category_lines' | 'category_lines'>,
+  pt: Pick<ProjectedTransaction, 'recurring_id' | 'installment_id' | 'currency' | 'has_category_lines' | 'category_lines'>,
 ): Pick<Transaction, 'has_category_lines' | 'category_lines' | 'currency'> | null {
   if (!pt.has_category_lines || !pt.category_lines?.length) return null
   return {
     has_category_lines: true,
     currency: pt.currency,
     category_lines: pt.category_lines.map((part, position) => ({
-      id: `${pt.recurring_id}-${position}`,
+      id: `${pt.installment_id ?? pt.recurring_id}-${position}`,
       category_id: part.category_id,
       amount: part.amount,
       share_type: 'exact',

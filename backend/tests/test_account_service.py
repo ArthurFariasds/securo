@@ -995,6 +995,55 @@ async def test_get_account_summary_bill_payment_of_prior_debt_leaves_cycle_total
 
 
 @pytest.mark.asyncio
+async def test_get_account_summary_credit_opening_balance_is_not_paid_off_debt(
+    session: AsyncSession, test_user, test_workspace
+):
+    """A credit opening balance is the synthetic row that reconciles a
+    connected card with the provider's balance, not a payment on any bill.
+    It must not shrink the older debt, or paying last cycle's bill would
+    read as overpaying it and cut that difference off this cycle's total,
+    every cycle (issue #668 follow-up)."""
+    account = await _make_account(session, test_user.id, "CC Opening Credit", acc_type="credit_card")
+    today = date.today()
+    last_month = today.replace(day=1) - timedelta(days=1)
+
+    await _add_txn(session, test_user.id, account.id, 72.94, "credit",
+                   last_month - timedelta(days=20), source="opening_balance")
+    await _add_txn(session, test_user.id, account.id, 800, "debit", last_month)
+    await _add_txn(session, test_user.id, account.id, 1000, "debit", today)
+    # Pays exactly last cycle's 800 bill.
+    await _add_txn(session, test_user.id, account.id, 800, "credit", today,
+                   transfer_pair_id=uuid.uuid4())
+
+    summary = await get_account_summary(session, account.id, test_workspace.id)
+    assert summary is not None
+    assert summary["monthly_expenses"] == pytest.approx(1000.0)
+    assert summary["projected_expenses"] == pytest.approx(1000.0)
+
+
+@pytest.mark.asyncio
+async def test_get_account_summary_debit_opening_balance_is_prior_debt(
+    session: AsyncSession, test_user, test_workspace
+):
+    """A debit opening balance is debt the card already carried when its
+    history starts, so a payment that settles it leaves this cycle's bill
+    total alone (issue #668)."""
+    account = await _make_account(session, test_user.id, "CC Opening Debt", acc_type="credit_card")
+    today = date.today()
+    last_month = today.replace(day=1) - timedelta(days=1)
+
+    await _add_txn(session, test_user.id, account.id, 500, "debit", last_month, source="opening_balance")
+    await _add_txn(session, test_user.id, account.id, 1000, "debit", today)
+    await _add_txn(session, test_user.id, account.id, 500, "credit", today,
+                   transfer_pair_id=uuid.uuid4())
+
+    summary = await get_account_summary(session, account.id, test_workspace.id)
+    assert summary is not None
+    assert summary["monthly_expenses"] == pytest.approx(1000.0)
+    assert summary["projected_expenses"] == pytest.approx(1000.0)
+
+
+@pytest.mark.asyncio
 async def test_get_account_summary_bill_linked_pre_window_payment_is_not_prior_debt(
     session: AsyncSession, test_user, test_workspace
 ):

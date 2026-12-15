@@ -40,11 +40,14 @@ describe('nav catalog', () => {
 
   it('has a link for every module in the catalog', () => {
     const covered = navItems.filter((i) => i.type === 'link').map((i) => i.module)
-    expect([...covered].sort()).toEqual([...MODULE_IDS].sort())
+    expect([...new Set(covered)].sort()).toEqual([...MODULE_IDS].sort())
   })
 
   it('gives every link a distinct module', () => {
-    const covered = navItems.filter((i) => i.type === 'link').map((i) => i.module)
+    // The credit-cards shortcut is a view into the accounts module.
+    const covered = navItems
+      .filter((i) => i.type === 'link' && i.key !== 'creditCards')
+      .map((i) => (i.type === 'link' ? i.module : null))
     expect(new Set(covered).size).toBe(covered.length)
   })
 })
@@ -55,6 +58,7 @@ describe('visibleNavItems', () => {
     expect(linkKeys(personal)).toEqual([
       'transactions',
       'accounts',
+      'creditCards',
       'import',
       'reports',
       'assets',

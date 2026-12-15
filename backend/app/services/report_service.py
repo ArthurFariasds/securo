@@ -42,6 +42,7 @@ from app.schemas.report import (
     ReportSummary,
 )
 from app.services import invoice_forecast_service
+from app.services.investment_account_service import INVESTMENT_ACCOUNT_TYPE
 from app.services.dashboard_service import (
     _account_balance_at,
     _get_forecast_transactions,
@@ -161,6 +162,9 @@ async def _net_worth_at(
     accounts_total = 0.0
     liabilities_total = 0.0
     composition: list[ReportCompositionItem] = []
+    # Decimal until the one final rounding: sub-cent holdings must add up
+    # exactly the way the wallet rollup does. Investment accounts add in here.
+    assets_sum = Decimal("0")
 
     # Cards on one consolidated credit line (same shared_balance_group) each
     # carry the whole line's debt, so they are summed as one item, the same way
@@ -200,6 +204,19 @@ async def _net_worth_at(
                     color=_ACCOUNT_TYPE_COLORS.get(account.type, "#6B7280"),
                     group="liabilities",
                 ))
+        elif account.type == INVESTMENT_ACCOUNT_TYPE:
+            # An account the user marked as an investment (a yielding payment
+            # account, say) is part of the portfolio, so its money is an
+            # asset, not cash in an account. Net worth is the same either way.
+            assets_sum += converted
+            if converted_val > 0:
+                composition.append(ReportCompositionItem(
+                    key=key,
+                    label=label,
+                    value=round(converted_val, 2),
+                    color=_ACCOUNT_TYPE_COLORS.get(account.type, "#6B7280"),
+                    group="assets",
+                ))
         else:
             accounts_total += converted_val
             if converted_val > 0:
@@ -221,9 +238,6 @@ async def _net_worth_at(
     if filtered:
         asset_stmt = asset_stmt.where(Asset.group_id.in_(asset_group_ids or []))
     asset_result = await session.execute(asset_stmt)
-    # Decimal until the one final rounding: sub-cent holdings must add up
-    # exactly the way the wallet rollup does.
-    assets_sum = Decimal("0")
     for asset in asset_result.scalars().all():
         val_result = await session.execute(
             select(AssetValue.amount)

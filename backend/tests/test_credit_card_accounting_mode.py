@@ -953,6 +953,72 @@ class TestEffectiveBillDateFiltersList:
         assert pending.id in {t.id for t in txs}
 
     @pytest.mark.asyncio
+    async def test_unlinked_rows_bucketed_to_bill_count_outside_the_window(
+        self, session, test_user, test_workspace, cc_account
+    ):
+        """A bill that just closed has its charges still pending and not yet
+        linked by the provider. Cycle math already set their effective_date
+        to the bill's due date, so they belong to it whatever window the
+        caller sends. A window bounded by due dates ([prev due + 1, due])
+        used to drop every purchase between the close and the previous due
+        date, both from the list and from the total. Same for a row moved
+        onto the bill by hand from before the window: in the bill, and not
+        counted again as older debt."""
+        from app.services.account_service import get_account_summary
+        from app.services.transaction_service import get_transactions
+        from app.models.credit_card_bill import CreditCardBill
+
+        # close=11, due=16: the bill due 2026-05-16 closes on 2026-05-11 and
+        # covers purchases from 2026-04-11.
+        may_bill = CreditCardBill(
+            user_id=test_user.id, account_id=cc_account.id,
+            external_id="may-just-closed", due_date=date(2026, 5, 16),
+            total_amount=Decimal("100"), currency="BRL",
+            created_at=datetime.now(timezone.utc),
+            updated_at=datetime.now(timezone.utc),
+        )
+        session.add(may_bill)
+        await session.flush()
+
+        # Bought after the close, before the previous bill's due date.
+        pending = await _make_tx(
+            session, test_user.id, cc_account.id,
+            date(2026, 4, 12), Decimal("40"),
+            effective_date=date(2026, 5, 16),
+        )
+        pending.status = "pending"
+        # Bought before the cycle, moved onto the May bill by hand.
+        moved = await _make_tx(
+            session, test_user.id, cc_account.id,
+            date(2026, 4, 5), Decimal("60"),
+            effective_date=date(2026, 5, 16),
+        )
+        moved.status = "pending"
+        moved.effective_bill_date = date(2026, 5, 16)
+        await session.commit()
+
+        for window in (
+            (date(2026, 4, 17), date(2026, 5, 16)),  # due-date bounded
+            (date(2026, 4, 11), date(2026, 5, 10)),  # close bounded
+        ):
+            txs, _, _ = await get_transactions(
+                session, test_workspace.id, test_user.id, account_id=cc_account.id,
+                bill_id=may_bill.id, from_date=window[0], to_date=window[1],
+                accounting_mode="cash",
+            )
+            ids = {t.id for t in txs}
+            assert pending.id in ids, window
+            assert moved.id in ids, window
+
+            summary = await get_account_summary(
+                session, cc_account.id, test_workspace.id,
+                date_from=window[0], date_to=window[1], bill_id=may_bill.id,
+            )
+            assert summary is not None
+            # Pending rows count in the projected total (the bill total shown).
+            assert summary["projected_expenses"] == 100.0, window
+
+    @pytest.mark.asyncio
     async def test_inprogress_cycle_includes_prev_close_day_tx_per_brazilian_convention(
         self, session, test_user, test_workspace, cc_account
     ):

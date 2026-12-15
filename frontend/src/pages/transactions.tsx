@@ -7,7 +7,7 @@ import { loadRange, saveRange } from '@/lib/remembered-range'
 import { Link, useNavigate, useSearchParams } from 'react-router-dom'
 import { useTranslation } from 'react-i18next'
 import { useDisplayLocale, useDateLocale } from '@/hooks/use-display-locale'
-import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
+import { useQueries, useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { transactions, categories as categoriesApi, categoryGroups as categoryGroupsApi, accounts as accountsApi, recurring, payees as payeesApi, admin, groups as groupsApi, rules as rulesApi, reconciliation as reconciliationApi } from '@/lib/api'
 import { invalidateFinancialQueries } from '@/lib/invalidate-queries'
 import { toast } from 'sonner'
@@ -58,6 +58,8 @@ import { CategorySelect } from '@/components/category-select'
 import { CategoryPicker } from '@/components/category-picker'
 import { TransactionDialog, type SaveAction, type TransactionSavePayload } from '@/components/transaction-dialog'
 import { PostTodayButton } from '@/components/post-today-button'
+import { ProjectedTransactionBadge } from '@/components/projected-transaction-badge'
+import { flattenProjectedInstallments, mergeNewestFirst, projectedInstallmentToTransaction } from '@/lib/projected-installments'
 import { extractApiError } from '@/lib/api-errors'
 import { refreshTransactionsView } from '@/lib/transactions-refresh'
 import { TransactionsColumnPicker } from '@/components/transactions-column-picker'
@@ -172,6 +174,9 @@ export default function TransactionsPage() {
   const [filterPayee, setFilterPayee] = useState<string>(searchParams.get('payee_id') ?? '')
   const [filterGroupId, setFilterGroupId] = useState<string>(searchParams.get('group_id') ?? '')
   const [filterType, setFilterType] = useState<string>(searchParams.get('type') ?? '')
+  // What the type filter asks the API for. Income and expense leave out the
+  // transfers between the user's own accounts, which have their own option.
+  const apiType = filterType === 'credit' ? 'income' : filterType === 'debit' ? 'expense' : filterType
   const [filterStatus, setFilterStatus] = useState<string>(searchParams.get('status') ?? '')
   // Hiding ignored rows is a reading preference, not a query someone re-picks
   // every visit, so it outlives the page the way page size and columns do. The
@@ -412,7 +417,7 @@ export default function TransactionsPage() {
         category_ids: filterCategoryIds.length > 0 ? filterCategoryIds : undefined,
         payee_id: filterPayee || undefined,
         group_id: filterGroupId || undefined,
-        type: filterType || undefined,
+        type: apiType || undefined,
         status: filterStatus || undefined,
         uncategorized: filterUncategorized ? true : undefined,
         from: filterFrom || undefined,
@@ -422,6 +427,8 @@ export default function TransactionsPage() {
         q: searchQuery || undefined,
         tags: tagFilters.length > 0 ? tagFilters : undefined,
         exclude_ignored: hideIgnored ? true : undefined,
+        // Investment accounts post a yield every day; they would drown the list.
+        exclude_investment_yield: true,
         // Mobile has no column headers to change sort; force date-desc so
         // the date grouping always works correctly.
         ...(isMobile ? { sort_by: 'date', sort_dir: 'desc' as const } : grid.apiSort),
@@ -449,7 +456,7 @@ export default function TransactionsPage() {
     category_ids: filterCategoryIds.length ? filterCategoryIds : undefined,
     payee_id: filterPayee || undefined,
     group_id: filterGroupId || undefined,
-    type: filterType || undefined,
+    type: apiType || undefined,
     status: filterStatus || undefined,
     uncategorized: filterUncategorized || undefined,
     from: filterFrom || undefined,
@@ -497,6 +504,40 @@ export default function TransactionsPage() {
     queryKey: ['accounts'],
     queryFn: () => accountsApi.list(),
   })
+
+  // Card parcels the bank has not sent yet, listed as "projected" rows. They
+  // are newest-first by nature, so they join the first page of a date-sorted
+  // list, and only when no filter they can't answer (category, payee, amount,
+  // tags...) is set. A row goes away once the real parcel syncs.
+  const projectionsApply = !noAccounts
+    && page === 1
+    && (isMobile || grid.sortBy === 'date')
+    && filterCategoryIds.length === 0 && !filterUncategorized && !filterPayee && !filterGroupId
+    && (filterType === '' || filterType === 'debit')
+    && (filterStatus === '' || filterStatus === 'posted')
+    && !filterMinAmount && !filterMaxAmount && tagFilters.length === 0
+  const projectionCardIds = useMemo(() => {
+    if (!projectionsApply) return []
+    // Same scope as the list query: the page's filter, else the collection.
+    const scope = filterAccountIds.length > 0 ? filterAccountIds : (activeAccountIds ?? [])
+    return (accountsList ?? [])
+      .filter(a => a.type === 'credit_card' && !a.is_closed)
+      .filter(a => scope.length === 0 || scope.includes(a.id))
+      .map(a => a.id)
+  }, [projectionsApply, accountsList, filterAccountIds, activeAccountIds])
+  const projectedInstallments = useQueries({
+    queries: projectionCardIds.map(accountId => ({
+      queryKey: ['accounts', accountId, 'projected-installments', { from: filterFrom, to: filterTo }],
+      queryFn: () => accountsApi.projectedInstallments(accountId, filterFrom || undefined, filterTo || undefined),
+    })),
+    combine: flattenProjectedInstallments,
+  })
+  const projectedTxRows = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase()
+    return projectedInstallments
+      .filter(p => !q || p.description.toLowerCase().includes(q))
+      .map(projectedInstallmentToTransaction)
+  }, [projectedInstallments, searchQuery])
 
   const { data: payeesList } = useQuery({
     queryKey: ['payees'],
@@ -782,15 +823,18 @@ export default function TransactionsPage() {
 
   const toggleSelect = (id: string, isShiftKey: boolean = false) => {
     setSelectedIds(prev =>
-      calculateRangeSelection(prev, lastSelectedId, id, filteredItems, isShiftKey, tx => !tx.is_shared)
+      calculateRangeSelection(prev, lastSelectedId, id, filteredItems, isShiftKey, tx => !tx.is_shared && !tx.virtual)
     )
     setLastSelectedId(id)
   }
 
   // Tag filtering is now applied server-side, so the visible list and the
   // page count both reflect the same filtered total — issue #88.
-  const filteredItems = useMemo(() => data?.items ?? [], [data?.items])
-  const selectableItems = filteredItems.filter(tx => !tx.is_shared)
+  const filteredItems = useMemo(
+    () => mergeNewestFirst(data?.items ?? [], data ? projectedTxRows : []),
+    [data, projectedTxRows],
+  )
+  const selectableItems = filteredItems.filter(tx => !tx.is_shared && !tx.virtual)
 
   // Group transactions by date for the mobile card view
   const groupedByDate = useMemo(() => {
@@ -993,7 +1037,7 @@ export default function TransactionsPage() {
           account_ids: effectiveAccountIds.length > 0 ? effectiveAccountIds : undefined,
           category_ids: filterCategoryIds.length > 0 ? filterCategoryIds : undefined,
           payee_id: filterPayee || undefined,
-          type: filterType || undefined,
+          type: apiType || undefined,
           status: filterStatus || undefined,
           uncategorized: filterUncategorized ? true : undefined,
           from: filterFrom || undefined,
@@ -1236,6 +1280,7 @@ export default function TransactionsPage() {
                 <span className="shrink-0" title={t('transactions.excludeFromReportsHint')}><HelpCircle className="h-3 w-3 text-blue-400" /></span>
               </span>
             )}
+            {tx.virtual && <ProjectedTransactionBadge />}
             {tx.recurring_transaction_id != null && (
               <span
                 className="inline-flex max-w-full items-center text-[10px] font-semibold uppercase tracking-wide text-primary bg-primary/5 border border-primary/10 px-1.5 py-0.5 rounded-full"
@@ -1663,19 +1708,21 @@ export default function TransactionsPage() {
             <TableBody>
               {filteredItems.map((tx) => (
                 <ContextMenu key={`${tx.id}:${menuEpoch}`}>
-                  <ContextMenuTrigger asChild disabled={!canWrite || tx.is_shared}>
+                  <ContextMenuTrigger asChild disabled={!canWrite || tx.is_shared || tx.virtual}>
                     <TableRow
                       ref={tx.id === highlightId ? highlightedRowRef : undefined}
                       onContextMenu={() => {
-                        if (canWrite && !tx.is_shared && !selectedIds.has(tx.id)) {
+                        if (canWrite && !tx.is_shared && !tx.virtual && !selectedIds.has(tx.id)) {
                           setSelectedIds(new Set([tx.id]))
                           setLastSelectedId(tx.id)
                         }
                       }}
                       className={`hover:bg-muted border-b border-border last:border-0 ${
                         selectedIds.has(tx.id) ? 'bg-primary/5' : ''
-                      } ${tx.is_shared || !canWrite ? 'cursor-default' : 'cursor-pointer'}`}
+                      } ${tx.virtual ? 'opacity-80' : ''} ${tx.is_shared || tx.virtual || !canWrite ? 'cursor-default' : 'cursor-pointer'}`}
                       onClick={() => {
+                        // A projected parcel does not exist yet: nothing to open.
+                        if (tx.virtual) return
                         if (tx.is_shared) {
                           // Owned by another user — view in the group context instead.
                           if (tx.group_id) navigate(`/groups/${tx.group_id}`)
@@ -1690,7 +1737,7 @@ export default function TransactionsPage() {
                         {/* Bulk operations are scoped to user.id so they
                             silently skip shared rows — hide the checkbox
                             on those to avoid the dead-end UX. */}
-                        {canWrite && !tx.is_shared && (
+                        {canWrite && !tx.is_shared && !tx.virtual && (
                           <input
                             type="checkbox"
                             checked={selectedIds.has(tx.id)}

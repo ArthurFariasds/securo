@@ -7,8 +7,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_async_session
 from app.core.workspace_context import WorkspaceContext, current_workspace
-from app.schemas.dashboard import DashboardSummary, SpendingByCategory, MonthlyTrend, ProjectedTransaction, BalanceHistory
-from app.services import dashboard_service
+from app.schemas.dashboard import (
+    BalanceHistory,
+    BalanceOverTimePoint,
+    DashboardSummary,
+    MonthlyTrend,
+    ProjectedTransaction,
+    SpendingByCategory,
+)
+from app.services import balance_over_time_service, dashboard_service
 
 router = APIRouter(prefix="/api/dashboard", tags=["dashboard"])
 
@@ -101,3 +108,18 @@ async def get_projected_transactions(
     except ValueError as exc:
         from fastapi import HTTPException
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@router.get("/balance-over-time", response_model=list[BalanceOverTimePoint])
+async def get_balance_over_time(
+    month: Optional[date] = Query(None, description="Month the window is centred on (default: this month)"),
+    span: int = Query(6, ge=1, le=12, description="Months shown on each side of `month`"),
+    account_ids: Optional[list[uuid.UUID]] = Query(None),
+    ctx: WorkspaceContext = Depends(current_workspace),
+    session: AsyncSession = Depends(get_async_session),
+):
+    """Money in the accounts at each month end, then the forecast with card bills."""
+    return await balance_over_time_service.get_balance_over_time(
+        session, ctx.workspace.id, ctx.user.primary_currency,
+        center=month, span=span, account_ids=account_ids,
+    )

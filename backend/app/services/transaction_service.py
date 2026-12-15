@@ -30,7 +30,11 @@ from app.schemas.transaction import (
 from app.schemas.transaction_split import TransactionSplitInput, TransactionSplitsInput
 from app.services import category_line_service, reconciliation_service, split_service
 from app.services.account_service import get_account, get_running_balances
-from app.services.credit_card_service import apply_effective_date, cc_cycle_bill_due_dates
+from app.services.credit_card_service import (
+    apply_effective_date,
+    cc_cycle_bill_due_dates,
+    unbilled_window_clause,
+)
 from app.services.rule_service import apply_rules_to_transaction
 from app.services.fx_rate_service import stamp_primary_amount, convert as fx_convert
 from app.services._query_filters import (
@@ -38,6 +42,9 @@ from app.services._query_filters import (
     any_line_in,
     counts_as_pnl,
     counts_as_user_pnl_row,
+    is_investment_yield_row,
+    is_not_transfer,
+    is_not_transfer_row,
     is_not_ignored,
     is_transfer,
     is_transfer_row,
@@ -145,6 +152,7 @@ async def get_transactions(
     include_summary: bool = False,
     user_pnl_only: bool = False,
     exclude_ignored: bool = False,
+    exclude_investment_yield: bool = False,
     include_running_balance: bool = False,
     primary_currency: Optional[str] = None,
 ) -> tuple[list[Transaction], int, Optional[dict]]:
@@ -298,10 +306,21 @@ async def get_transactions(
         # filtered set, so the totals a hidden list shows stay the totals of
         # what it is showing.
         base_query = base_query.where(is_not_ignored())
+    if exclude_investment_yield:
+        # Investment accounts post a yield every day; lists that show all
+        # accounts together leave them out.
+        base_query = base_query.where(~is_investment_yield_row())
     if txn_type == "transfer":
         # Not a value of the `type` column: a transfer is still stored as a
         # credit or a debit, so this narrows to the transfer family instead.
         base_query = base_query.where(is_transfer_row())
+    elif txn_type in ("income", "expense"):
+        # Income or expense proper: credits or debits that are not
+        # transfers, which have a filter of their own above.
+        base_query = base_query.where(
+            Transaction.type == ("credit" if txn_type == "income" else "debit"),
+            is_not_transfer_row(),
+        )
     elif txn_type:
         base_query = base_query.where(Transaction.type == txn_type)
     if status:
@@ -377,6 +396,16 @@ async def get_transactions(
             if to_date:
                 unlinked_clauses.append(filter_date_col <= to_date)
             bill_predicates.append(_and(*unlinked_clauses))
+            # (c) unlinked txs already bucketed into THIS bill: cycle math
+            # (or a manual override) set their effective_date to its due
+            # date. They belong here whatever window the caller sent. A bill
+            # that just closed has its charges still pending and unlinked,
+            # and any window that does not start exactly on the cycle's close
+            # dropped the ones before it.
+            bill_predicates.append(_and(
+                Transaction.bill_id.is_(None),
+                Transaction.effective_date == active_due_subq,
+            ))
         base_query = base_query.where(or_(*bill_predicates))
     else:
         # Cycle-math fallback (no bill_id was passed). The opt-in
@@ -387,86 +416,76 @@ async def get_transactions(
         # /transactions list and other generic callers leave it False.
         if unbilled_only:
             base_query = base_query.where(Transaction.bill_id.is_(None))
-        # Forward-pointing override catch (issue #162): a manual override
-        # pointing past this cycle's right edge (e.g., user wants the tx
-        # on a future bill that doesn't exist yet) won't fit any closed
-        # bill window either — past bills are by definition behind us.
-        # Honor the user's explicit intent by including those orphans in
-        # the in-progress cycle so the tx stays visible until a real bill
-        # eventually anchors it. Limited to `unbilled_only` so the global
-        # /transactions list isn't reshaped by the same rule.
-        if unbilled_only and to_date is not None:
-            from sqlalchemy import and_ as _and
-            window_clauses = []
-            if from_date:
-                window_clauses.append(filter_date_col >= from_date)
-            window_clauses.append(filter_date_col <= to_date)
-            base_query = base_query.where(or_(
-                _and(*window_clauses),
-                _and(
-                    Transaction.effective_bill_date.is_not(None),
-                    Transaction.effective_bill_date > to_date,
-                ),
-            ))
-        else:
-            # Single-account date window: if it is exactly one bill cycle of
-            # a credit card account, membership is bill-based, not
-            # window-based. A manual effective_bill_date names a bill by its
-            # DUE date, and a due date can sit inside the NEXT cycle's
-            # purchase window (close 24 / due 18: the Aug bill is due 08-18,
-            # inside the Sep window 07-24 to 08-23), so window bucketing
-            # put overridden txs on the wrong bill and emptied their own
-            # bill (issue #563). The rule: no override stays in the window
-            # exactly as before; an override belongs to this bill when it
-            # falls after the previous bill's due date and on or before
-            # this bill's due date, so every override date maps to exactly
-            # one bill. Any other window shape, or an account whose
-            # close/due days make two bills share a due date (degenerate),
-            # keeps the historical behavior untouched.
-            cycle = None
-            if from_date is not None and to_date is not None:
-                # The list endpoint funnels the single account_id param into
-                # account_ids, so accept either shape when exactly one
-                # account is in scope.
-                single_account = account_id
-                if single_account is None and account_ids is not None and len(account_ids) == 1:
-                    single_account = account_ids[0]
-                if single_account is not None:
-                    acct_row = (
-                        await session.execute(
-                            select(
-                                Account.type,
-                                Account.statement_close_day,
-                                Account.payment_due_day,
-                            ).where(Account.id == single_account)
-                        )
-                    ).first()
-                    if acct_row is not None and acct_row[0] == "credit_card":
-                        cycle = cc_cycle_bill_due_dates(
-                            from_date, to_date, acct_row[1], acct_row[2]
-                        )
-            if cycle is None or cycle["degenerate"]:
-                if from_date:
-                    base_query = base_query.where(filter_date_col >= from_date)
-                if to_date:
-                    base_query = base_query.where(filter_date_col <= to_date)
-            else:
-                from sqlalchemy import and_ as _and
-
-                override = Transaction.effective_bill_date
-                base_query = base_query.where(
-                    or_(
-                        _and(
-                            override.is_(None),
-                            filter_date_col >= from_date,
-                            filter_date_col <= to_date,
-                        ),
-                        _and(
-                            override > cycle["prev"],
-                            override <= cycle["this"],
-                        ),
+        # Single-account date window: if it is exactly one bill cycle of a
+        # credit card account, membership is bill-based, not window-based.
+        # A manual effective_bill_date names a bill by its DUE date, and a
+        # due date can sit inside the NEXT cycle's purchase window (close
+        # 24 / due 18: the Aug bill is due 08-18, inside the Sep window
+        # 07-24 to 08-23), so window bucketing put overridden txs on the
+        # wrong bill and emptied their own bill (issue #563). The rule: no
+        # override stays in the window exactly as before; an override
+        # belongs to this bill when it falls after the previous bill's due
+        # date and on or before this bill's due date, so every override date
+        # maps to exactly one bill. Any other window shape, or an account
+        # whose close/due days make two bills share a due date (degenerate),
+        # keeps the historical behavior untouched.
+        cycle = None
+        if from_date is not None and to_date is not None:
+            # The list endpoint funnels the single account_id param into
+            # account_ids, so accept either shape when exactly one account
+            # is in scope.
+            single_account = account_id
+            if single_account is None and account_ids is not None and len(account_ids) == 1:
+                single_account = account_ids[0]
+            if single_account is not None:
+                acct_row = (
+                    await session.execute(
+                        select(
+                            Account.type,
+                            Account.statement_close_day,
+                            Account.payment_due_day,
+                        ).where(Account.id == single_account)
                     )
+                ).first()
+                if acct_row is not None and acct_row[0] == "credit_card":
+                    cycle = cc_cycle_bill_due_dates(
+                        from_date, to_date, acct_row[1], acct_row[2]
+                    )
+        if unbilled_only and to_date is not None:
+            # Open and future cycles: the same bill-based rule, plus the
+            # forward catch of issue #162 on the cycle open today (see
+            # `unbilled_window_clause`, shared with the account summary).
+            if from_date is not None:
+                base_query = base_query.where(unbilled_window_clause(
+                    filter_date_col, from_date, to_date, cycle, app_today(),
+                ))
+            else:
+                base_query = base_query.where(or_(
+                    filter_date_col <= to_date,
+                    Transaction.effective_bill_date > to_date,
+                ))
+        elif cycle is None or cycle["degenerate"]:
+            if from_date:
+                base_query = base_query.where(filter_date_col >= from_date)
+            if to_date:
+                base_query = base_query.where(filter_date_col <= to_date)
+        else:
+            from sqlalchemy import and_ as _and
+
+            override = Transaction.effective_bill_date
+            base_query = base_query.where(
+                or_(
+                    _and(
+                        override.is_(None),
+                        filter_date_col >= from_date,
+                        filter_date_col <= to_date,
+                    ),
+                    _and(
+                        override > cycle["prev"],
+                        override <= cycle["this"],
+                    ),
                 )
+            )
     if search:
         term = f"%{search}%"
         base_query = base_query.where(
@@ -526,6 +545,9 @@ async def get_transactions(
             # The rows qualify by holding a transfer part; their income and
             # expense parts are not what this filter asks about.
             parts_query = parts_query.where(is_transfer(line_category_id()))
+        elif txn_type in ("income", "expense"):
+            # A split row's transfer parts are not income or expense.
+            parts_query = parts_query.where(is_not_transfer(line_category_id()))
         parts_subq = parts_query.subquery()
         summary_rows = await session.execute(
             select(
@@ -663,7 +685,7 @@ async def get_transactions(
                     category_id, category_ids, payee_id, search, uncategorized,
                     txn_type, tags, status, currency, account_types, transaction_ids,
                     min_amount is not None, max_amount is not None,
-                    exclude_transfers, user_pnl_only, exclude_ignored,
+                    exclude_transfers, user_pnl_only, exclude_ignored, exclude_investment_yield,
                     group_id, bill_id, unbilled_only,
                     # Without the opening row the walk misses its amount
                     # whenever it falls inside the range.

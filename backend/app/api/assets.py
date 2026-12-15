@@ -33,10 +33,16 @@ from app.schemas.asset import (
     AssetUpdate,
     AssetValueCreate,
     AssetValueRead,
+    InvestmentAccountHoldingRead,
     MarketSymbolMatch,
     MarketSymbolQuote,
 )
-from app.services import asset_import_service, asset_service, asset_transaction_service
+from app.services import (
+    asset_import_service,
+    asset_service,
+    asset_transaction_service,
+    investment_account_service,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -191,6 +197,17 @@ async def portfolio_trend(
     session: AsyncSession = Depends(get_async_session),
 ):
     return await asset_service.get_portfolio_trend(session, ctx.workspace.id, ctx.user_id)
+
+
+@router.get("/investment-accounts", response_model=list[InvestmentAccountHoldingRead])
+async def list_investment_accounts(
+    ctx: WorkspaceContext = Depends(current_workspace),
+    session: AsyncSession = Depends(get_async_session),
+):
+    """Accounts of type "investment", valued like holdings (balance + yield)."""
+    return await investment_account_service.list_investment_account_holdings(
+        session, ctx.workspace.id, ctx.user.primary_currency
+    )
 
 
 # ----------------------------------------------------------------------------

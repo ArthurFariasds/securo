@@ -21,6 +21,8 @@ import type {
   AccountRunningBalancePoint,
   Collection,
   CreditCardBill,
+  CreditCardBillStatus,
+  ProjectedInstallment,
   LoanBalanceAdjustment,
   LoanBalanceUpdate,
   LoanSchedule,
@@ -76,6 +78,7 @@ import type {
   WorkspaceRole,
   Asset,
   AssetGroup,
+  InvestmentAccountHolding,
   AssetImportPreview,
   AssetImportResult,
   AssetOrderImport,
@@ -90,6 +93,7 @@ import type {
   SpendingByCategory,
   MonthlyTrend,
   BalanceHistory,
+  BalanceOverTimePoint,
   PaginatedTransactions,
   ReportResponse,
   Group,
@@ -542,6 +546,16 @@ export const accounts = {
     const { data } = await api.get(`/accounts/${id}/bills`, { params: { limit } })
     return data
   },
+  /** Each bill with what paid it, the ones the bank has not sent included. */
+  billStatuses: async (id: string): Promise<CreditCardBillStatus[]> => {
+    const { data } = await api.get(`/accounts/${id}/bill-statuses`)
+    return data
+  },
+  /** Card parcels the bank has not sent yet, over the same window as `summary`. */
+  projectedInstallments: async (id: string, from?: string, to?: string, billId?: string): Promise<ProjectedInstallment[]> => {
+    const { data } = await api.get(`/accounts/${id}/projected-installments`, { params: { from, to, bill_id: billId } })
+    return data
+  },
   close: async (id: string): Promise<Account> => {
     const { data } = await api.post(`/accounts/${id}/close`)
     return data
@@ -620,6 +634,8 @@ export const transactions = {
     exclude_transfers?: boolean
     user_pnl_only?: boolean
     exclude_ignored?: boolean
+    /** Leave out what investment accounts earned (their daily yields). */
+    exclude_investment_yield?: boolean
     tags?: string[]
     min_amount?: number
     max_amount?: number
@@ -1460,6 +1476,15 @@ export const dashboard = {
     })
     return data
   },
+  /** Money in the accounts per month, `span` months each side of `month` (YYYY-MM-01). */
+  balanceOverTime: async (month: string, accountIds?: string[], span = 6): Promise<BalanceOverTimePoint[]> => {
+    const extra = acctIdsParam(accountIds)
+    const { data } = await api.get('/dashboard/balance-over-time', {
+      params: { ...extra.params, month, span },
+      ...(extra.paramsSerializer ? { paramsSerializer: extra.paramsSerializer } : {}),
+    })
+    return data
+  },
 }
 
 // Assets
@@ -1500,8 +1525,12 @@ export const assets = {
   deleteValue: async (valueId: string): Promise<void> => {
     await api.delete(`/assets/values/${valueId}`)
   },
-  portfolioTrend: async (): Promise<{ assets: { id: string; name: string; type: string; group_id: string | null }[]; trend: Record<string, unknown>[]; total: number }> => {
+  portfolioTrend: async (): Promise<{ assets: { id: string; name: string; type: string; group_id: string | null; account_id?: string }[]; trend: Record<string, unknown>[]; total: number }> => {
     const { data } = await api.get('/assets/portfolio-trend')
+    return data
+  },
+  investmentAccounts: async (): Promise<InvestmentAccountHolding[]> => {
+    const { data } = await api.get('/assets/investment-accounts')
     return data
   },
   marketSearch: async (q: string, limit = 15): Promise<MarketSymbolMatch[]> => {

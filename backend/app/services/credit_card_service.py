@@ -211,3 +211,93 @@ def cc_cycle_bill_due_dates(
         "next": d_next,
         "degenerate": d_this == d_prev or d_this == d_next,
     }
+
+
+def unbilled_window_clause(bucket_date, window_start, window_end, cycle, today):
+    """Which unbilled rows belong to an open or future cycle's window.
+
+    `cycle` is `cc_cycle_bill_due_dates` for the window (None when the
+    window is not exactly one cycle).
+
+    - Rows without a manual ``effective_bill_date`` bucket by their date in
+      the window, as before.
+    - An overridden row names its bill by due date. When the window is one
+      cycle it belongs here only if that date falls in ``(prev, this]``.
+      Matching the override against the purchase window instead put a row
+      moved onto the open bill on the NEXT bill too, since a due date sits
+      inside the next cycle's purchase window.
+    - Forward catch (issue #162): an override past this bill stays visible
+      in the cycle that is open today, the only bucket that is always on
+      screen. A future cycle does not catch it, or every bill ahead would
+      count the same row.
+
+    Not a cycle (hand-picked range, degenerate close/due pair): the
+    historical rule, window by bucket date plus overrides past the window.
+    """
+    from sqlalchemy import and_, or_
+
+    from app.models.transaction import Transaction
+
+    override = Transaction.effective_bill_date
+    if cycle is None or cycle["degenerate"]:
+        return or_(
+            and_(bucket_date >= window_start, bucket_date <= window_end),
+            and_(override.is_not(None), override > window_end),
+        )
+    clauses = [
+        and_(override.is_(None), bucket_date >= window_start, bucket_date <= window_end),
+        and_(override > cycle["prev"], override <= cycle["this"]),
+    ]
+    # Only the cycle open today: a closed cycle whose bill the provider has
+    # not delivered yet is on screen next to it, and catching there too would
+    # count the same row twice.
+    if window_start <= today <= window_end:
+        clauses.append(override > cycle["this"])
+    return or_(*clauses)
+
+
+def bill_closing_date(bill, close_day: Optional[int]) -> Optional[date]:
+    """The day a bill closed.
+
+    The provider's own closing date when it sent one (Pluggy's
+    `billClosingDate`): banks shift the close around weekends and holidays,
+    so the account's `statement_close_day` can be a day off. Otherwise the
+    last `close_day` on or before the due date, the same recovery the
+    frontend's `closeDateForBill` does. None when neither is known.
+    """
+    raw = bill.raw_data if isinstance(bill.raw_data, dict) else None
+    provider_close = raw.get("billClosingDate") if raw else None
+    if isinstance(provider_close, str) and len(provider_close) >= 10:
+        try:
+            return date.fromisoformat(provider_close[:10])
+        except ValueError:
+            pass
+    if not close_day:
+        return None
+    due = bill.due_date
+    same_month = _clamp_day(due.year, due.month, close_day)
+    if same_month <= due:
+        return same_month
+    prev_year, prev_month = (due.year - 1, 12) if due.month == 1 else (due.year, due.month - 1)
+    return _clamp_day(prev_year, prev_month, close_day)
+
+
+def provider_bill_payments(bills) -> list[tuple[date, Decimal]]:
+    """Payments the provider reported on its bills, as (date, amount).
+
+    Pluggy lists a payment on the bill whose cycle it happened in, and
+    sometimes repeats the same payment on two bills under different ids,
+    so they are deduplicated on (date, amount) across all bills.
+    """
+    seen: set[tuple[date, Decimal]] = set()
+    for bill in bills:
+        raw = bill.raw_data if isinstance(bill.raw_data, dict) else None
+        for payment in (raw or {}).get("payments") or []:
+            try:
+                when = date.fromisoformat(str(payment["paymentDate"])[:10])
+                amount = Decimal(str(payment["amount"]))
+            except (KeyError, TypeError, ValueError, ArithmeticError):
+                continue
+            if amount > 0:
+                seen.add((when, amount))
+    return sorted(seen)

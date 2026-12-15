@@ -935,7 +935,16 @@ async def get_portfolio_trend(
     )
     active_assets = list(result.scalars().all())
 
-    if not active_assets:
+    # Accounts marked as investments are part of the portfolio too; they
+    # chart as their balance over time.
+    from app.services.investment_account_service import (
+        get_investment_account_series,
+        get_investment_accounts,
+    )
+
+    investment_accounts = await get_investment_accounts(session, workspace_id)
+
+    if not active_assets and not investment_accounts:
         return {"assets": [], "trend": [], "total": 0.0}
 
     # Get user's primary currency for conversion
@@ -950,15 +959,20 @@ async def get_portfolio_trend(
     # One lookup per distinct currency: a missing rate can trigger a
     # provider sync, which must not repeat for every asset in it.
     convertible_currencies = {primary_currency}
-    for currency in {asset.currency for asset in active_assets} - {primary_currency}:
+    currencies = {asset.currency for asset in active_assets} | {
+        account.currency for account in investment_accounts
+    }
+    for currency in currencies - {primary_currency}:
         if await has_rate(session, currency, primary_currency):
             convertible_currencies.add(currency)
-    convertible_assets = [
+    active_assets = [
         asset for asset in active_assets if asset.currency in convertible_currencies
     ]
-    if not convertible_assets:
+    investment_accounts = [
+        account for account in investment_accounts if account.currency in convertible_currencies
+    ]
+    if not active_assets and not investment_accounts:
         return {"assets": [], "trend": [], "total": 0.0}
-    active_assets = convertible_assets
 
     values_map = await _load_asset_native_values(session, active_assets)
 
@@ -991,6 +1005,20 @@ async def get_portfolio_trend(
                 values_map[aid] = vals
 
         for d, _ in vals:
+            all_dates.add(d)
+
+    for account in investment_accounts:
+        aid = str(account.id)
+        asset_meta.append({
+            "id": aid,
+            "name": account.display_name or account.name,
+            "type": "investment",
+            "group_id": None,
+            "account_id": aid,
+        })
+        asset_currency[aid] = account.currency
+        values_map[aid] = await get_investment_account_series(session, account)
+        for d, _ in values_map[aid]:
             all_dates.add(d)
 
     if not all_dates:

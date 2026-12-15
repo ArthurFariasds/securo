@@ -226,6 +226,35 @@ def is_not_transfer(category_id):
     )
 
 
+# Pluggy's category for interest and dividends ("Proceeds interests and
+# dividends"): what an investment account earns, whatever category it got.
+PROVIDER_YIELD_CATEGORY = "03060000"
+
+
+def is_investment_yield_row():
+    """SQL filter: what an investment account earned, the daily yields a
+    transaction list leaves out so they do not drown everything else.
+
+    A credit on an investment-type account that is neither the opening
+    balance nor a transfer (paired, or in a transfer-like category), or that
+    the provider files as interest and dividends whatever its category.
+    Deposits and withdrawals are transfers, so they stay.
+    """
+    return and_(
+        Transaction.account_id.in_(select(Account.id).where(Account.type == "investment")),
+        Transaction.type == "credit",
+        Transaction.source != "opening_balance",
+        Transaction.transfer_pair_id.is_(None),
+        or_(
+            # Coalesced so a row with no provider data is not NULL here, which
+            # would make the negation used by lists drop it.
+            func.coalesce(Transaction.raw_data["categoryId"].as_string(), "") == PROVIDER_YIELD_CATEGORY,
+            Transaction.category_id.is_(None),
+            Transaction.category_id.not_in(_transfer_category_ids()),
+        ),
+    )
+
+
 def is_transfer_row():
     """SQL filter for a transaction *list*: the row is a paired transfer, or
     its category or any of its category lines is transfer-like. A list shows
@@ -233,6 +262,15 @@ def is_transfer_row():
     return or_(
         is_transfer(Transaction.category_id),
         any_line_in(_transfer_category_ids()),
+    )
+
+
+def is_not_transfer_row():
+    """SQL filter for a transaction *list*: the negation of
+    `is_transfer_row`, safe for uncategorized rows (see `is_not_transfer`)."""
+    return and_(
+        is_not_transfer(Transaction.category_id),
+        ~any_line_in(_transfer_category_ids()),
     )
 
 

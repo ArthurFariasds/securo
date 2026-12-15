@@ -24,9 +24,12 @@ from app.schemas.account import (
     AccountSummary,
     AccountUpdate,
     CreditCardBillRead,
+    CreditCardBillStatusRead,
+    ProjectedInstallmentRead,
 )
 from app.services import account_service
 from app.services.admin_service import get_credit_card_accounting_mode
+from app.services.installment_projection_service import projections_for_window
 from app.services.fx_rate_service import _resolve_rate
 
 router = APIRouter(prefix="/api/accounts", tags=["accounts"])
@@ -184,13 +187,51 @@ async def get_account_bills(
     Returns an empty list for non-CC accounts and for CC accounts that have
     no synced bills (provider doesn't expose them, or first sync hasn't
     happened). Issue #92.
+
+    Each bill also says when it closed and whether it is paid.
     """
-    bills = await account_service.get_credit_card_bills(
+    bills = await account_service.get_credit_card_bills_with_status(
         session, account_id, ctx.workspace.id, limit=limit,
     )
     if bills is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Account not found")
     return bills
+
+
+@router.get("/{account_id}/bill-statuses", response_model=list[CreditCardBillStatusRead])
+async def get_credit_card_bill_statuses(
+    account_id: uuid.UUID,
+    ctx: WorkspaceContext = Depends(current_workspace),
+    session: AsyncSession = Depends(get_async_session),
+):
+    """Every bill of a credit card with what paid it and what is left,
+    oldest first, including the cycles the provider has not sent yet
+    (estimated) up to two months from today. Empty for other accounts."""
+    statuses = await account_service.get_credit_card_bill_statuses(
+        session, account_id, ctx.workspace.id,
+    )
+    if statuses is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Account not found")
+    return statuses
+
+
+@router.get("/{account_id}/projected-installments", response_model=list[ProjectedInstallmentRead])
+async def get_projected_installments(
+    account_id: uuid.UUID,
+    date_from: Optional[date] = Query(None, alias="from"),
+    date_to: Optional[date] = Query(None, alias="to"),
+    bill_id: Optional[uuid.UUID] = Query(None, description="Parcels expected on this bill's month"),
+    ctx: WorkspaceContext = Depends(current_workspace),
+    session: AsyncSession = Depends(get_async_session),
+):
+    """Card parcels the bank has not sent yet, forecast onto the bills ahead.
+
+    Takes the same window as the summary, so a bill view lists exactly the
+    parcels its forecast total counts. Empty for non-CC accounts."""
+    account = await account_service.get_account(session, account_id, ctx.workspace.id)
+    if account is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Account not found")
+    return await projections_for_window(session, account, date_from, date_to, bill_id)
 
 
 @router.get("/{account_id}/loan-schedule", response_model=LoanScheduleRead)

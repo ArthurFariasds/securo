@@ -88,7 +88,9 @@ class ProjectedCategoryLine(BaseModel):
 
 
 class ProjectedTransaction(BaseModel):
-    recurring_id: str
+    # The recurring rule this occurrence comes from, or None for a card parcel
+    # the bank has not sent yet (then `installment_id` is set).
+    recurring_id: Optional[str]
     account_id: Optional[str] = None
     description: str
     amount: float
@@ -104,3 +106,21 @@ class ProjectedTransaction(BaseModel):
     # Split template: `category_*` are empty and the parts are listed here.
     has_category_lines: bool = False
     category_lines: list[ProjectedCategoryLine] = []
+    # Card parcel forecast (see installment_projection_service): a stable id
+    # and which parcel of the purchase it is.
+    installment_id: Optional[str] = None
+    installment_number: Optional[int] = None
+    total_installments: Optional[int] = None
+
+
+class BalanceOverTimePoint(BaseModel):
+    """One month of the dashboard's balance-over-time chart.
+
+    `actual` is the real balance: at month end for past months, today for
+    the current one. `projected` is the forecast balance at month end, for
+    the current month on. The current month carries both, so the actual and
+    projected lines meet there."""
+
+    month: str  # YYYY-MM
+    actual: Optional[float] = None
+    projected: Optional[float] = None

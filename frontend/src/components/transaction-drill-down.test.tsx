@@ -3,7 +3,7 @@ import { fireEvent, screen, waitFor } from '@testing-library/react'
 
 import { TransactionDrillDown } from '@/components/transaction-drill-down'
 import { Dialog, DialogContent, DialogTitle } from '@/components/ui/dialog'
-import { admin, dashboard, transactions } from '@/lib/api'
+import { accounts, admin, dashboard, transactions } from '@/lib/api'
 import { renderWithProviders } from '@/test/utils'
 
 vi.mock('@/contexts/auth-context', () => ({
@@ -11,6 +11,7 @@ vi.mock('@/contexts/auth-context', () => ({
 }))
 
 vi.mock('@/lib/api', () => ({
+  accounts: { list: vi.fn() },
   transactions: { list: vi.fn() },
   dashboard: { projectedTransactions: vi.fn() },
   admin: { accountingMode: vi.fn() },
@@ -45,6 +46,7 @@ describe('TransactionDrillDown', () => {
     vi.mocked(transactions.list).mockResolvedValue({ items: [], total: 0 } as never)
     vi.mocked(dashboard.projectedTransactions).mockResolvedValue([])
     vi.mocked(admin.accountingMode).mockResolvedValue({ mode: 'cash' } as never)
+    vi.mocked(accounts.list).mockResolvedValue([])
   })
 
   afterEach(() => {
@@ -84,5 +86,43 @@ describe('TransactionDrillDown', () => {
     fireEvent.keyDown(document, { key: 'Escape' })
 
     await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1))
+  })
+})
+
+describe('TransactionDrillDown row details', () => {
+  beforeEach(() => {
+    vi.mocked(dashboard.projectedTransactions).mockResolvedValue([])
+    vi.mocked(admin.accountingMode).mockResolvedValue({ mode: 'cash' } as never)
+    vi.mocked(accounts.list).mockResolvedValue([
+      { id: 'acc-card', name: 'Visa Platinum', display_name: null },
+      { id: 'acc-closed', name: 'Old Card', display_name: 'Card I closed', is_closed: true },
+    ] as never)
+  })
+
+  afterEach(() => {
+    vi.resetAllMocks()
+  })
+
+  function tx(id: string, accountId: string) {
+    return {
+      id, description: `Purchase ${id}`, date: '2026-11-05', type: 'debit', amount: 50,
+      amount_primary: null, currency: 'USD', status: 'posted', account_id: accountId,
+      category: { id: 'cat-food', name: 'Food', icon: 'utensils', color: '#f59e0b' },
+      category_lines: [], attachment_count: 0,
+    }
+  }
+
+  it('names the account or card each purchase was made with, after the category', async () => {
+    vi.mocked(transactions.list).mockResolvedValue({
+      items: [tx('a', 'acc-card'), tx('b', 'acc-closed')], total: 2,
+    } as never)
+    renderWithProviders(
+      <TransactionDrillDown filter={{ title: 'Food', category_id: 'cat-food' }} onClose={vi.fn()} />,
+    )
+    const date = new Date('2026-11-05T00:00:00').toLocaleDateString('en-US')
+    expect(await screen.findByText(`${date} · Food · Visa Platinum`)).toBeInTheDocument()
+    // A closed card is still named, by the name the user gave it.
+    expect(screen.getByText(`${date} · Food · Card I closed`)).toBeInTheDocument()
+    expect(accounts.list).toHaveBeenCalledWith(true)
   })
 })

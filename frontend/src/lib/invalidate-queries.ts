@@ -23,4 +23,7 @@ export function invalidateFinancialQueries(queryClient: QueryClient) {
   queryClient.invalidateQueries({ queryKey: ['budgets'] })
   queryClient.invalidateQueries({ queryKey: ['reports'] })
   queryClient.invalidateQueries({ queryKey: ['drill-down'] })
+  // Investment accounts (and their yield) are part of the Assets page.
+  queryClient.invalidateQueries({ queryKey: ['investment-accounts'] })
+  queryClient.invalidateQueries({ queryKey: ['portfolio-trend'] })
 }

@@ -205,3 +205,17 @@ class AssetValueRead(BaseModel):
     source: str
 
     model_config = ConfigDict(from_attributes=True)
+
+
+class InvestmentAccountHoldingRead(BaseModel):
+    """An account of type "investment", shown on the portfolio as a holding.
+    `gain_loss` is its yield; `total_invested` is the balance without it."""
+
+    id: uuid.UUID
+    name: str
+    currency: str
+    current_value: float
+    current_value_primary: Optional[float] = None
+    gain_loss: float
+    total_invested: float
+    connection_id: Optional[uuid.UUID] = None

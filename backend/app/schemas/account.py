@@ -132,8 +132,33 @@ class CreditCardBillRead(BaseModel):
     total_amount: float
     currency: str
     minimum_payment: Optional[float] = None
+    # The day the bill closed: the provider's own when it sent one, else
+    # recovered from the account's close day. None when neither is known.
+    closing_date: Optional[date] = None
+    # Payments into the card between this bill's close and the next one's.
+    paid_amount: float = 0.0
+    # True once those payments cover the bill total.
+    is_paid: bool = False
 
     model_config = ConfigDict(from_attributes=True)
+
+
+class CreditCardBillStatusRead(BaseModel):
+    """Where a card bill stands: what it totals, what paid it, what is left.
+
+    Also covers the cycles the provider has not sent yet (`estimated`, no
+    `bill_id`), valued as the credit cards page shows them.
+    """
+
+    bill_id: Optional[uuid.UUID] = None
+    estimated: bool
+    due_date: date
+    closing_date: Optional[date] = None
+    total_amount: float
+    # Payments into the card between this bill's close and the next one's.
+    paid_amount: float
+    remaining_amount: float
+    is_paid: bool
 
 
 class AccountSummary(BaseModel):
@@ -213,3 +238,25 @@ class LoanBalanceAdjustment(BaseModel):
     adjustment: float
     current_debt: float
     transaction_id: Optional[uuid.UUID] = None
+
+
+class ProjectedInstallmentRead(BaseModel):
+    """A card parcel the bank has not sent yet, forecast from the parcels
+    already on the account. Virtual: there is no transaction behind it."""
+
+    id: str
+    account_id: uuid.UUID
+    source_transaction_id: uuid.UUID
+    description: str
+    amount: float
+    currency: str
+    date: date
+    effective_date: date
+    installment_number: int
+    total_installments: int
+    installment_total_amount: Optional[float] = None
+    installment_purchase_date: Optional[date] = None
+    category_id: Optional[uuid.UUID] = None
+    category_name: Optional[str] = None
+    category_icon: Optional[str] = None
+    category_color: Optional[str] = None

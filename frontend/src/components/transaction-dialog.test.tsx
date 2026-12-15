@@ -2,7 +2,7 @@ import { screen, within } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
 
 import { TransactionDialog } from '@/components/transaction-dialog'
-import { assets, currencies, groups, mortgagePayments, payees, transactions } from '@/lib/api'
+import { accounts as accountsApi, assets, currencies, groups, mortgagePayments, payees, transactions } from '@/lib/api'
 import { renderWithProviders, t } from '@/test/utils'
 import type { Account, RecurringTransaction, Transaction } from '@/types'
 
@@ -544,4 +544,91 @@ it('Enter in a field does not save parts that do not add up', async () => {
   await user.clear(first)
   await user.type(first, '30{Enter}')
   expect(onSave).not.toHaveBeenCalled()
+})
+
+// Bill month (issue #92 manual override), picked as a month and a year.
+// Card: close 28 / due 10, one bank bill due 2026-11-08.
+const ccAccount = {
+  id: 'acc-cc', name: 'Card', type: 'credit_card', currency: 'USD',
+  statement_close_day: 28, payment_due_day: 10,
+}
+
+function renderBillMonthDialog(
+  over: Partial<Transaction> = {},
+  statementBillMonth: string | null = null,
+) {
+  vi.spyOn(currencies, 'list').mockResolvedValue([])
+  vi.spyOn(payees, 'list').mockResolvedValue([])
+  vi.spyOn(groups, 'list').mockResolvedValue([])
+  vi.spyOn(accountsApi, 'bills').mockResolvedValue([
+    { id: 'bill-nov', due_date: '2026-11-08' } as never,
+  ])
+  const onSave = vi.fn()
+  const rendered = renderWithProviders(
+    <TransactionDialog
+      open
+      onClose={vi.fn()}
+      transaction={transferLegFixture('unused', {
+        id: 'tx-cc', account_id: 'acc-cc', source: 'manual', transfer_pair_id: null,
+        description: 'Purchase', date: '2026-10-30', ...over,
+      })}
+      statementBillMonth={statementBillMonth}
+      categories={[]}
+      categoryGroups={[]}
+      accounts={[ccAccount]}
+      onSave={onSave}
+      loading={false}
+      error={null}
+    />,
+  )
+  return {
+    ...rendered,
+    onSave,
+    month: () => screen.getByRole('combobox', { name: t('transactions.billMonthMonth') }) as HTMLSelectElement,
+    year: () => screen.getByRole('combobox', { name: t('transactions.billMonthYear') }) as HTMLSelectElement,
+  }
+}
+
+it('starts the bill month on the bill the purchase is listed under', () => {
+  const { month, year } = renderBillMonthDialog({}, '2026-11')
+  expect(month().value).toBe('11')
+  expect(year().value).toBe('2026')
+})
+
+it('starts the bill month on the card cycle when opened outside a bill', () => {
+  // close 28: a purchase on 10-30 closes 11-28 and is due 12-10
+  const { month, year } = renderBillMonthDialog()
+  expect(month().value).toBe('12')
+  expect(year().value).toBe('2026')
+})
+
+it('no longer offers the bill due date as a free date field', () => {
+  renderBillMonthDialog()
+  expect(screen.queryByText('Effective bill date')).not.toBeInTheDocument()
+})
+
+it('saves an untouched bill month without adding an override', async () => {
+  const { user, onSave } = renderBillMonthDialog({}, '2026-11')
+  await user.click(screen.getByRole('button', { name: t('common.save') }))
+  expect(onSave.mock.calls[0][0].effective_bill_date).toBeNull()
+  expect(onSave.mock.calls[0][0].date).toBe('2026-10-30')
+})
+
+it('moves the purchase to the picked month and year by that bill due date', async () => {
+  const { user, onSave, month, year } = renderBillMonthDialog({}, '2026-12')
+  await user.selectOptions(year(), '2027')
+  await user.selectOptions(month(), '1')
+  await user.click(screen.getByRole('button', { name: t('common.save') }))
+  expect(onSave.mock.calls[0][0].effective_bill_date).toBe('2027-01-10')
+  // The purchase date itself is untouched.
+  expect(onSave.mock.calls[0][0].date).toBe('2026-10-30')
+})
+
+it('drops a manual move when the automatic month is picked again', async () => {
+  const { user, onSave, month } = renderBillMonthDialog({ effective_bill_date: '2027-01-10' })
+  expect(month().value).toBe('1')
+  await user.selectOptions(screen.getByRole('combobox', { name: t('transactions.billMonthYear') }), '2026')
+  await user.selectOptions(month(), '12')
+  await user.click(screen.getByRole('button', { name: t('common.save') }))
+  expect(onSave.mock.calls[0][0].effective_bill_date).toBeNull()
 })

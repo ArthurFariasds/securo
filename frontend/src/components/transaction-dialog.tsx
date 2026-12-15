@@ -7,8 +7,10 @@ import { formatAmountInput, formatCurrency, parseAmountInput } from '@/lib/forma
 import { amountToCents, parseCents } from '@/lib/mortgage-split'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useAuth } from '@/contexts/auth-context'
-import { assets as assetsApi, currencies as currenciesApi, transactions as transactionsApi, settings as settingsApi, payees as payeesApi, rules as rulesApi, categories as categoriesApi, categoryGroups as categoryGroupsApi, mortgagePayments as mortgagePaymentsApi } from '@/lib/api'
+import { accounts as accountsApi, assets as assetsApi, currencies as currenciesApi, transactions as transactionsApi, settings as settingsApi, payees as payeesApi, rules as rulesApi, categories as categoriesApi, categoryGroups as categoryGroupsApi, mortgagePayments as mortgagePaymentsApi } from '@/lib/api'
 import { localDateString } from '@/lib/date-utils'
+import { currentBillMonth, cycleBillDueDate, resolveBillOverride } from '@/lib/credit-card-cycle'
+import { BillMonthField } from '@/components/bill-month-field'
 import { invalidateFinancialQueries } from '@/lib/invalidate-queries'
 import { extractApiError } from '@/lib/api-errors'
 import { normalizeRuleMatchValue } from '@/lib/rule-match-utils'
@@ -122,13 +124,14 @@ export function TransactionDialog({
   duplicateDraft = null,
   formResetKey = 0,
   defaultAccountId,
+  statementBillMonth = null,
 }: {
   open: boolean
   onClose: () => void
   transaction: Transaction | null
   categories: Category[]
   categoryGroups: CategoryGroup[]
-  accounts: { id: string; name: string; display_name?: string | null; type?: string; currency?: string; secured_asset_id?: string | null }[]
+  accounts: { id: string; name: string; display_name?: string | null; type?: string; currency?: string; secured_asset_id?: string | null; statement_close_day?: number | null; payment_due_day?: number | null }[]
   recurringMatch?: RecurringTransaction
   onSave: (data: TransactionSavePayload, recurringData?: { frequency: string; end_date?: string }, installmentData?: InstallmentSeriesInput, pendingFiles?: File[], action?: SaveAction) => void
   onDelete?: () => void
@@ -142,6 +145,9 @@ export function TransactionDialog({
   formResetKey?: number
   /** Account preselected when creating a new transaction. */
   defaultAccountId?: string
+  /** The credit-card bill month (`yyyy-MM`) the transaction is listed under
+   * where the dialog was opened from, when that view is exactly one bill. */
+  statementBillMonth?: string | null
 }) {
   const { t } = useTranslation()
   const [preview, setPreview] = useState<AttachmentPreview | null>(null)
@@ -233,6 +239,7 @@ export function TransactionDialog({
               transaction={transaction}
               duplicateDraft={duplicateDraft}
               defaultAccountId={defaultAccountId}
+              statementBillMonth={statementBillMonth}
               categories={categories}
               categoryGroups={categoryGroups}
               accounts={accounts}
@@ -395,6 +402,7 @@ function TransactionForm({
   transaction,
   duplicateDraft,
   defaultAccountId,
+  statementBillMonth,
   categories,
   categoryGroups,
   accounts,
@@ -415,9 +423,10 @@ function TransactionForm({
   transaction: Transaction | null
   duplicateDraft: TransactionEditPayload | null
   defaultAccountId?: string
+  statementBillMonth: string | null
   categories: Category[]
   categoryGroups: CategoryGroup[]
-  accounts: { id: string; name: string; display_name?: string | null; type?: string; currency?: string; secured_asset_id?: string | null }[]
+  accounts: { id: string; name: string; display_name?: string | null; type?: string; currency?: string; secured_asset_id?: string | null; statement_close_day?: number | null; payment_due_day?: number | null }[]
   recurringMatch?: RecurringTransaction
   onSave: (data: TransactionEditPayload, recurringData?: { frequency: string; end_date?: string }, installmentData?: InstallmentSeriesInput, pendingFiles?: File[], action?: SaveAction) => void
   onDelete?: () => void
@@ -471,9 +480,31 @@ function TransactionForm({
   const [payeeId, setPayeeId] = useState(seed?.payee_id ?? '')
   const [accountId, setAccountId] = useState(seed?.account_id ?? defaultAccountId ?? '')
   const [notes, setNotes] = useState(seed?.notes ?? '')
-  // Manual CC bucketing override (issue #92). Empty = auto. Visible only
-  // when the selected account is a credit card.
-  const [effectiveBillDate, setEffectiveBillDate] = useState(seed?.effective_bill_date ?? '')
+  // Manual CC bucketing override (issue #92), picked as a bill month and
+  // year. Null = untouched: the row keeps whatever override it had. Visible
+  // only when the selected account is a credit card with a due day.
+  const [billMonthChoice, setBillMonthChoice] = useState<string | null>(null)
+  const billAccount = accounts.find(a => a.id === accountId)
+  const isCcAccount = billAccount?.type === 'credit_card'
+  const { data: accountBills } = useQuery({
+    queryKey: ['accounts', accountId, 'bills'],
+    queryFn: () => accountsApi.bills(accountId, 24),
+    enabled: isCcAccount && !!accountId,
+  })
+  const billsForAccount = accountBills ?? []
+  const originalBillOverride = seed?.effective_bill_date ?? null
+  // The bill the automatic logic places the row in. An unchanged row sits
+  // where it is listed (or its bank bill); a new or re-dated one follows the
+  // card's cycle from its purchase date.
+  const autoBillMonth = (() => {
+    const closeDay = billAccount?.statement_close_day
+    const dueDay = billAccount?.payment_due_day
+    if (transaction && !originalBillOverride && date === transaction.date && accountId === transaction.account_id) {
+      return statementBillMonth ?? currentBillMonth(transaction, billsForAccount, closeDay, dueDay)
+    }
+    return cycleBillDueDate(date, closeDay, dueDay)?.slice(0, 7) ?? null
+  })()
+  const shownBillMonth = billMonthChoice ?? originalBillOverride?.slice(0, 7) ?? autoBillMonth
   const [convertedAmount, setConvertedAmount] = useState(
     seed?.amount_primary != null ? formatAmountInput(seed.amount_primary, displayLocale, 8) : ''
   )
@@ -868,10 +899,16 @@ function TransactionForm({
         // (sent both for synced and manual edits since the user can hand-
         // correct the bucketing on either; null clears the override back to
         // auto bucketing).
-        const selectedAcc = accounts.find(a => a.id === accountId)
-        const isCcSelected = selectedAcc?.type === 'credit_card'
-        const overridePayload: Partial<Transaction> = isCcSelected
-          ? { effective_bill_date: effectiveBillDate || null }
+        const overridePayload: Partial<Transaction> = isCcAccount
+          ? {
+              effective_bill_date: resolveBillOverride({
+                chosenMonth: billMonthChoice,
+                autoMonth: autoBillMonth,
+                originalOverride: originalBillOverride,
+                bills: billsForAccount,
+                dueDay: billAccount?.payment_due_day,
+              }),
+            }
           : {}
         // Splits ride along on the same payload — the backend treats a
         // missing `splits` field as untouched and a present payload as
@@ -1381,41 +1418,14 @@ function TransactionForm({
         </label>
       )}
 
-      {/* Manual bill-cycle override (issue #92). CC accounts only. Empty
-          input = use auto bucketing (Pluggy bill_id when available, cycle
-          math otherwise). Setting the date forces this tx into the bill
-          whose due_date matches. */}
-      {(() => {
-        const selectedAcc = accounts.find(a => a.id === accountId)
-        if (selectedAcc?.type !== 'credit_card') return null
-        return (
-          <div className="space-y-2">
-            <Label>
-              {t('transactions.effectiveBillDate', 'Effective bill date')}{' '}
-              <span className="text-muted-foreground font-normal text-xs">
-                ({t('transactions.effectiveBillDateHint', 'manual, overrides the automatic cycle')})
-              </span>
-            </Label>
-            <div className="inline-flex items-center gap-1">
-              <DatePickerInput
-                value={effectiveBillDate}
-                onChange={setEffectiveBillDate}
-                placeholder={t('transactions.effectiveBillDatePlaceholder', 'Bill due date (optional)')}
-              />
-              {effectiveBillDate && (
-                <button
-                  type="button"
-                  className="h-9 w-9 inline-flex items-center justify-center rounded-md text-muted-foreground hover:text-foreground hover:bg-muted/50 transition-colors shrink-0"
-                  onClick={() => setEffectiveBillDate('')}
-                  title={t('transactions.clearOverride', 'Remover sobrescrição')}
-                >
-                  <X className="h-4 w-4" />
-                </button>
-              )}
-            </div>
-          </div>
-        )
-      })()}
+      {/* Manual bill-cycle override (issue #92). CC accounts only. Starts
+          on the bill the row sits in; picking another month and year moves
+          it into that bill (saved as the bill's due date), and picking the
+          automatic month again drops the override. The purchase date never
+          changes. */}
+      {isCcAccount && billAccount?.payment_due_day && shownBillMonth && (
+        <BillMonthField value={shownBillMonth} onChange={setBillMonthChoice} />
+      )}
 
       {/* A settlement-sourced transaction *is* the movement clearing a
           group debt; splitting it would create circular accounting
@@ -1683,7 +1693,7 @@ function MortgagePaymentEditor({
   accounts,
 }: {
   transaction: Transaction
-  accounts: { id: string; name: string; display_name?: string | null; type?: string; currency?: string; secured_asset_id?: string | null }[]
+  accounts: { id: string; name: string; display_name?: string | null; type?: string; currency?: string; secured_asset_id?: string | null; statement_close_day?: number | null; payment_due_day?: number | null }[]
 }) {
   const { t } = useTranslation()
   const queryClient = useQueryClient()

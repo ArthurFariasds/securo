@@ -29,17 +29,7 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table'
-import {
-  ComposedChart,
-  Area,
-  Line,
-  XAxis,
-  YAxis,
-  Tooltip as RechartsTooltip,
-  DefaultTooltipContent,
-  ResponsiveContainer,
-} from 'recharts'
-import { CheckCircle2, CalendarIcon, ChevronDown, Clock, Paperclip, Target, ArrowUpDown, HelpCircle, EyeClosed, AlertCircle } from 'lucide-react'
+import { CheckCircle2, CalendarIcon, Clock, Paperclip, Target, ArrowUpDown, HelpCircle, EyeClosed, AlertCircle } from 'lucide-react'
 import { Link, useNavigate, useSearchParams } from 'react-router-dom'
 import { ICON_MAP } from '@/lib/category-icons'
 import { PageHeader } from '@/components/page-header'
@@ -55,12 +45,14 @@ import { TransactionCalendarView } from '@/components/transaction-calendar-view'
 import { TransactionsViewSwitcher, type TransactionsViewMode } from '@/components/transactions-view-switcher'
 import { RuleDialog, type RuleDialogInitialData } from '@/components/rule-dialog'
 import { usePrivacyMode } from '@/hooks/use-privacy-mode'
+import { BalanceOverTimeChart } from '@/components/balance-over-time-chart'
+import { CategorySpendingPieChart } from '@/components/category-spending-pie-chart'
 import { useIsMobile } from '@/hooks/use-mobile'
 import { useAuth } from '@/contexts/auth-context'
 import { useCollectionFilter } from '@/contexts/collection-filter-context'
 import { resolveDateFnsLocale } from '@/lib/date-fns-locale'
 import type { Rule, Transaction } from '@/types'
-import { formatCompactCurrency, formatCurrency } from '@/lib/format'
+import { formatCurrency } from '@/lib/format'
 import { shouldShowPendingBadge } from '@/lib/transaction-status'
 
 function formatDate(dateStr: string, locale = 'pt-BR') {
@@ -75,9 +67,6 @@ function parseHashtags(notes: string | null): string[] {
 
 const MONTH_REGEX = /^\d{4}-\d{2}$/
 const MONTH_STRING_LENGTH = 7
-const COMPARISON_MONTH_PARAM = 'comparison_month'
-const EMPTY_COMPARISON_MONTHS: string[] = []
-
 function parseMonthFromParams(params: URLSearchParams): string | null {
   const monthParam = params.get('month')
   if (monthParam && MONTH_REGEX.test(monthParam)) {
@@ -95,26 +84,10 @@ function parseMonthFromParams(params: URLSearchParams): string | null {
   return null
 }
 
-function normalizeComparisonMonths(months: string[], availableMonths: string[], viewedMonth: string): string[] {
-  const available = new Set(availableMonths)
-  return [...new Set(months)]
-    .filter((month) => MONTH_REGEX.test(month) && month < viewedMonth && available.has(month))
-    .sort()
-    .slice(-24)
-}
-
-function defaultComparisonMonths(availableMonths: string[], viewedMonth: string): string[] {
-  const firstMonth = shiftMonth(viewedMonth, -12)
-  return availableMonths
-    .filter((month) => MONTH_REGEX.test(month) && month >= firstMonth && month < viewedMonth)
-    .sort()
-}
-
-
 export default function DashboardPage() {
   const { t, i18n } = useTranslation()
   const navigate = useNavigate()
-  const { mask, privacyMode, MASK } = usePrivacyMode()
+  const { mask } = usePrivacyMode()
   const isMobile = useIsMobile()
   const { user } = useAuth()
   const userCurrency = user?.preferences?.currency_display ?? 'USD'
@@ -189,8 +162,6 @@ export default function DashboardPage() {
   const [createRuleInitialData, setCreateRuleInitialData] = useState<RuleDialogInitialData | undefined>(undefined)
   const queryClient = useQueryClient()
   const [headerCalOpen, setHeaderCalOpen] = useState(false)
-  const [comparisonPickerOpen, setComparisonPickerOpen] = useState(false)
-  const [hoveredDay, setHoveredDay] = useState<number | null>(null)
   const dateFnsLocale = resolveDateFnsLocale(i18n.resolvedLanguage ?? i18n.language)
   const { from: monthStart, to: monthEnd } = monthRange(selectedMonth)
   const monthParam = monthStart
@@ -211,71 +182,6 @@ export default function DashboardPage() {
   // silently falling back to "all accounts".
   const noAccounts = activeAccountIds !== null && activeAccountIds.length === 0
 
-  const { data: comparisonMonthOptions, isLoading: comparisonMonthsLoading } = useQuery({
-    queryKey: ['dashboard', 'balance-history-months', activeAccountIds],
-    queryFn: () => dashboard.balanceHistoryMonths(acctIds),
-    enabled: !noAccounts,
-    staleTime: 60_000,
-  })
-  const availableComparisonMonths = comparisonMonthOptions ?? EMPTY_COMPARISON_MONTHS
-  const defaultMonths = useMemo(
-    () => defaultComparisonMonths(availableComparisonMonths, selectedMonth),
-    [availableComparisonMonths, selectedMonth],
-  )
-  const requestedComparisonMonths = useMemo(
-    () => searchParams.getAll(COMPARISON_MONTH_PARAM),
-    [searchParams],
-  )
-  const validComparisonMonths = useMemo(
-    () => normalizeComparisonMonths(
-      requestedComparisonMonths,
-      availableComparisonMonths,
-      selectedMonth,
-    ),
-    [requestedComparisonMonths, availableComparisonMonths, selectedMonth],
-  )
-  const comparisonMonths = validComparisonMonths.length > 0 ? validComparisonMonths : defaultMonths
-
-  useEffect(() => {
-    // Only prune once the options have loaded; a failed request must not drop a shared selection.
-    if (comparisonMonthsLoading || !comparisonMonthOptions || requestedComparisonMonths.length === 0) return
-    // After navigation the URL is ahead of selectedMonth for one render; validate against the month it asks for.
-    const urlMonth = parseMonthFromParams(searchParams)
-    if (urlMonth && urlMonth !== selectedMonth) return
-    if (
-      requestedComparisonMonths.length === validComparisonMonths.length &&
-      requestedComparisonMonths.every((month, index) => month === validComparisonMonths[index])
-    ) return
-
-    const params = new URLSearchParams(searchParams.toString())
-    params.delete(COMPARISON_MONTH_PARAM)
-    validComparisonMonths.forEach((month) => params.append(COMPARISON_MONTH_PARAM, month))
-    setSearchParams(params, { replace: true })
-  }, [
-    comparisonMonthsLoading,
-    comparisonMonthOptions,
-    requestedComparisonMonths,
-    validComparisonMonths,
-    selectedMonth,
-    searchParams,
-    setSearchParams,
-  ])
-
-  const toggleComparisonMonth = (month: string, checked: boolean) => {
-    const nextMonths = checked
-      ? [...comparisonMonths, month]
-      : comparisonMonths.filter((selected) => selected !== month)
-    if (nextMonths.length === 0 || nextMonths.length > 24) return
-
-    const params = new URLSearchParams(searchParams.toString())
-    params.delete(COMPARISON_MONTH_PARAM)
-    const orderedMonths = [...new Set(nextMonths)].sort()
-    orderedMonths.forEach((selected) => {
-      params.append(COMPARISON_MONTH_PARAM, selected)
-    })
-    setSearchParams(params)
-  }
-
   const { data: summary, isLoading: summaryLoading, isFetching: summaryFetching } = useQuery({
     queryKey: ['dashboard', 'summary', selectedMonth, activeAccountIds, activeWalletIds],
     queryFn: () => dashboard.summary(monthParam, undefined, acctIds, walletIds),
@@ -288,16 +194,6 @@ export default function DashboardPage() {
   })
 
 
-  const { data: balanceHistory, isLoading: balanceHistoryLoading } = useQuery({
-    queryKey: ['dashboard', 'balance-history', selectedMonth, activeAccountIds, comparisonMonths],
-    queryFn: () => dashboard.balanceHistory(
-      monthParam,
-      acctIds,
-      comparisonMonths.length > 0 ? comparisonMonths.map((value) => `${value}-01`) : undefined,
-    ),
-    enabled: !noAccounts && !comparisonMonthsLoading,
-  })
-
   const { data: currentMonthTxs, isLoading: currentTxLoading } = useQuery({
     queryKey: ['transactions', 'cumulative', selectedMonth, activeAccountIds],
     queryFn: () => transactions.list({
@@ -305,6 +201,8 @@ export default function DashboardPage() {
       to: monthEnd,
       limit: 500,
       exclude_transfers: true,
+      // Investment accounts post a yield every day; they would drown the list.
+      exclude_investment_yield: true,
       account_ids: acctIds,
     }),
     enabled: !noAccounts,
@@ -453,44 +351,6 @@ export default function DashboardPage() {
   }
 
 
-  const cumulativeData = useMemo(() => {
-    if (!balanceHistory) return []
-    const daysInMonth = monthLastDay(selectedMonth)
-    const opening = balanceHistory.opening_balance
-    const result: {
-      day: number
-      current: number | null
-      comparison: number | null
-      median: number | null
-      band: [number, number] | null
-    }[] = []
-    let lastComparison: number | null = null
-    for (let day = 1; day <= daysInMonth; day++) {
-      const cur = balanceHistory.current.find(d => d.day === day)
-      const comparisonPoint = balanceHistory.comparison?.find(d => d.day === day)
-      if (comparisonPoint?.balance != null && balanceHistory.comparison_opening_balance != null) {
-        lastComparison = comparisonPoint.balance - balanceHistory.comparison_opening_balance
-      } else if (comparisonPoint) {
-        // A null balance is a day after today; only carry over days the comparison month lacks.
-        lastComparison = null
-      }
-      const base = balanceHistory.baseline.find(d => d.day === day)
-      const hasBand = base?.lower_quartile != null && base?.upper_quartile != null
-      result.push({
-        day,
-        current: cur?.balance != null ? cur.balance - opening : null,
-        comparison: lastComparison,
-        median: base?.median ?? null,
-        band: hasBand ? [base!.lower_quartile!, base!.upper_quartile!] : null,
-      })
-    }
-    return result
-  }, [balanceHistory, selectedMonth])
-
-  const lastCurrentPoint = [...cumulativeData].reverse().find(d => d.current !== null)
-  const lastDay = lastCurrentPoint?.day ?? 0
-  const monthVariation = lastCurrentPoint?.current ?? 0
-
   const primaryCurrency = summary?.primary_currency ?? userCurrency
   const totalBalance = summary?.total_balance_primary ?? Object.values(summary?.total_balance ?? {}).reduce((a, b) => a + Number(b), 0)
   const projectedBalance = summary?.projected_balance_primary ?? Object.values(summary?.projected_balance ?? {}).reduce((a, b) => a + Number(b), 0)
@@ -527,9 +387,10 @@ export default function DashboardPage() {
   // Net worth's "Available balance" breakdown row: every account that is not
   // a card or loan (unlike the headline `availableBalance`, which is
   // checking/savings only), so with the card and loan rows it reconciles with
-  // `totalBalance` — which sums all account types.
+  // `totalBalance` — which sums all account types. Investment accounts are
+  // left out here because the summary already counts them in `assetsValue`.
   const nonCardAccountsBalance = (accountsList ?? [])
-    .filter((a) => (activeAccountIds ? activeAccountIds.includes(a.id) : true) && a.type !== 'credit_card' && a.type !== 'loan')
+    .filter((a) => (activeAccountIds ? activeAccountIds.includes(a.id) : true) && a.type !== 'credit_card' && a.type !== 'loan' && a.type !== 'investment')
     .reduce((sum, a) => sum + Number(a.balance_primary ?? a.current_balance), 0)
 
   // Savings rate & projection
@@ -684,7 +545,7 @@ export default function DashboardPage() {
       // A split template's occurrence shows its parts like a split row.
       const projectedSplit = projectedSplitSource(pt) as Transaction | null
       rows.push({
-        key: `proj-${pt.recurring_id}-${pt.date}`,
+        key: `proj-${pt.installment_id ?? pt.recurring_id}-${pt.date}`,
         description: pt.description,
         date: pt.date,
         type: pt.type,
@@ -704,8 +565,8 @@ export default function DashboardPage() {
         parentOwnerName: null,
         groupName: null,
         isIgnored: false,
-        installmentNumber: null,
-        totalInstallments: null,
+        installmentNumber: pt.installment_number ?? null,
+        totalInstallments: pt.total_installments ?? null,
         showPendingBadge: false,
         splitSource: projectedSplit,
       })
@@ -1008,6 +869,21 @@ export default function DashboardPage() {
         )}
       </div>
 
+      {/* Balance over time: real month-end balances, then the forecast.
+          Full width, like the balance card above it. */}
+      <div className="mb-5">
+        <BalanceOverTimeChart
+          month={selectedMonth}
+          accountIds={acctIds}
+          enabled={!noAccounts}
+          currency={userCurrency}
+          locale={locale}
+          uiLocale={uiLocale}
+          onMonthClick={handleMonthChange}
+          className="h-[380px]"
+        />
+      </div>
+
       {/* Uncategorized banner */}
       {!summaryLoading && (
         uncategorizedCount > 0 ? (
@@ -1046,7 +922,7 @@ export default function DashboardPage() {
         )
       )}
 
-      {/* Charts: Category Spending Bars + Balance Evolution */}
+      {/* Charts: Category Spending Bars + Category Shares */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-5 mb-5" style={{ gridAutoRows: 'minmax(380px, auto)' }}>
         {/* Category Spending Bars */}
         <div className="bg-card rounded-xl border border-border shadow-sm flex flex-col max-h-[420px]">
@@ -1129,278 +1005,24 @@ export default function DashboardPage() {
           </div>
         </div>
 
-        {/* Cumulative Spending Comparison */}
-        <div className="bg-card rounded-xl border border-border shadow-sm max-h-[420px] flex flex-col">
-          <div className="px-5 pt-5 pb-3 shrink-0">
-            <div className="flex items-start justify-between mb-0.5">
-              <div>
-                <div className="flex flex-wrap items-center gap-2">
-                  <p className="text-base font-bold text-foreground">{t('dashboard.balanceFlow')}</p>
-                  <Popover open={comparisonPickerOpen} onOpenChange={setComparisonPickerOpen}>
-                    <PopoverTrigger asChild>
-                      <Button
-                        type="button"
-                        variant="outline"
-                        size="sm"
-                        disabled={availableComparisonMonths.filter((month) => month < selectedMonth).length === 0}
-                        aria-label={comparisonMonths.length === 1
-                          ? monthLabel(comparisonMonths[0], uiLocale)
-                          : `${t('dashboard.compareMonths')} (${comparisonMonths.length})`}
-                        className="h-7 gap-1.5 px-2 text-[11px] font-medium"
-                      >
-                        <CalendarIcon className="size-3.5" />
-                        {comparisonMonths.length === 1
-                          ? monthLabel(comparisonMonths[0], uiLocale)
-                          : `${t('dashboard.compareMonths')} (${comparisonMonths.length})`}
-                        <ChevronDown className="size-3" />
-                      </Button>
-                    </PopoverTrigger>
-                    <PopoverContent align="start" className="w-64 p-2">
-                      <p className="px-2 pb-2 text-xs font-semibold text-foreground">
-                        {t('dashboard.selectComparisonMonths')}
-                      </p>
-                      <div className="max-h-64 overflow-y-auto">
-                        {availableComparisonMonths
-                          .filter((month) => month < selectedMonth)
-                          .slice()
-                          .reverse()
-                          .map((month) => {
-                            const checked = comparisonMonths.includes(month)
-                            return (
-                              <label
-                                key={month}
-                                className="flex cursor-pointer items-center gap-2 rounded-sm px-2 py-1.5 text-xs hover:bg-muted"
-                              >
-                                <input
-                                  type="checkbox"
-                                  checked={checked}
-                                  disabled={
-                                    (checked && comparisonMonths.length === 1) ||
-                                    (!checked && comparisonMonths.length >= 24)
-                                  }
-                                  onChange={(event) => toggleComparisonMonth(month, event.target.checked)}
-                                />
-                                <span>{monthLabel(month, uiLocale)}</span>
-                              </label>
-                            )
-                          })}
-                      </div>
-                      {availableComparisonMonths.filter((month) => month < selectedMonth).length === 0 && (
-                        <p className="px-2 py-2 text-xs text-muted-foreground">{t('dashboard.noData')}</p>
-                      )}
-                    </PopoverContent>
-                  </Popover>
-                </div>
-                <p className="text-xs text-muted-foreground mt-0.5">
-                  {new Date(`${selectedMonth}-01T00:00:00`).toLocaleDateString(dateLocale)} → {new Date(`${selectedMonth}-${String(lastCurrentPoint?.day ?? monthLastDay(selectedMonth)).padStart(2, '0')}T00:00:00`).toLocaleDateString(dateLocale)}
-                </p>
-              </div>
-              {!balanceHistoryLoading && lastCurrentPoint && (
-                <div className="text-right">
-                  <p className="text-[10px] font-medium text-muted-foreground uppercase tracking-wide">{t('dashboard.balancePeriodVariation')}</p>
-                  <span className={`text-lg font-bold tabular-nums ${monthVariation >= 0 ? 'text-emerald-600' : 'text-rose-500'}`}>
-                    {mask(`${monthVariation > 0 ? '+' : ''}${formatCurrency(monthVariation, userCurrency, locale)}`)}
-                  </span>
-                </div>
-              )}
-            </div>
-            <div className="flex items-center gap-3 mt-2">
-              <span className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
-                <span className="inline-block w-3 h-0.5 rounded-full bg-emerald-500" />
-                {t('dashboard.balanceCurrentMonthLegend')}
-              </span>
-              {comparisonMonths.length === 1 ? (
-                <span className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
-                  <span className="inline-block w-3 border-t-2 border-dashed border-slate-400" />
-                  {monthLabel(comparisonMonths[0], uiLocale)}
-                </span>
-              ) : (
-                <>
-                  <span className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
-                    <span className="inline-block w-3 h-0.5 rounded-full bg-slate-400" />
-                    {t('dashboard.balanceMedianLegend')}
-                  </span>
-                  {cumulativeData.some((point) => point.band !== null) && (
-                    <span className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
-                      <span className="inline-block w-3 h-2 rounded-sm bg-slate-400/25" />
-                      {t('dashboard.balanceRangeLegend')}
-                    </span>
-                  )}
-                </>
-              )}
-            </div>
-          </div>
-          <div className="px-1 pb-4 flex-1 min-h-0">
-            {balanceHistoryLoading ? (
-              <Skeleton className="h-full w-full" />
-            ) : cumulativeData.length > 0 ? (
-              <ResponsiveContainer width="100%" height="100%">
-                <ComposedChart
-                  data={cumulativeData}
-                  margin={{ top: 4, right: 8, left: 0, bottom: 0 }}
-                  className="cursor-pointer"
-                  onMouseMove={(state) => {
-                    const idx = state?.activeTooltipIndex
-                    const index = idx == null ? NaN : Number(idx)
-                    const point = Number.isInteger(index) ? cumulativeData[index] : undefined
-                    setHoveredDay(point?.day ?? null)
-                  }}
-                  onMouseLeave={() => setHoveredDay(null)}
-                  onClick={(_state) => {
-                    // Access activePayload from the underlying native event target chart state
-                    const chartState = _state as unknown as { activePayload?: Array<{ payload: { day: number } }> }
-                    const payload = chartState?.activePayload ?? []
-                    if (payload[0]) {
-                      const day = String(payload[0].payload.day).padStart(2, '0')
-                      const dateStr = `${selectedMonth}-${day}`
-                      setDrillDown({
-                        title: t('dashboard.drillDownDay', { date: new Date(dateStr + 'T00:00:00').toLocaleDateString(dateLocale) }),
-                        from: dateStr,
-                        to: dateStr,
-                      })
-                    }
-                  }}
-                >
-                  <defs>
-                    <linearGradient id="cumGrad" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="5%" stopColor="#10B981" stopOpacity={0.18} />
-                      <stop offset="95%" stopColor="#10B981" stopOpacity={0.02} />
-                    </linearGradient>
-                  </defs>
-                  <XAxis
-                    dataKey="day"
-                    tick={{ fontSize: 10, fill: 'var(--muted-foreground)' }}
-                    axisLine={false}
-                    tickLine={false}
-                    interval={3}
-                  />
-                  <YAxis
-                    tickFormatter={(v) => {
-                      if (privacyMode) return ''
-                      if (v === 0) return '0'
-                      return formatCompactCurrency(v, userCurrency, locale)
-                    }}
-                    tick={{ fontSize: 10, fill: 'var(--muted-foreground)' }}
-                    axisLine={false}
-                    tickLine={false}
-                    width={64}
-                    tickCount={5}
-                    domain={[
-                      (dataMin: number) => Math.min(0, Math.floor(dataMin / 100) * 100),
-                      (dataMax: number) => Math.max(0, Math.ceil(dataMax / 100) * 100),
-                    ]}
-                  />
-                  <RechartsTooltip
-                    content={({ payload, ...props }) => (
-                      <DefaultTooltipContent
-                        {...props}
-                        payload={payload.map((entry) => entry.dataKey === 'current' && typeof entry.value === 'number'
-                          ? {
-                            ...entry,
-                            color: entry.value === 0
-                              ? 'var(--muted-foreground)'
-                              : entry.value > 0 ? '#10B981' : '#F43F5E',
-                          }
-                          : entry)}
-                      />
-                    )}
-                    formatter={(value, name) => {
-                      const fmt = (v: number) => (privacyMode ? MASK : formatCurrency(v, userCurrency, locale))
-                      if (name === 'band') {
-                        const range = value as [number, number] | null
-                        return [range ? `${fmt(range[0])} – ${fmt(range[1])}` : '\u2014', t('dashboard.balanceRangeLegend')]
-                      }
-                      if (name === 'comparison') {
-                        return [
-                          value !== null ? fmt(Number(value)) : '\u2014',
-                          monthLabel(comparisonMonths[0], uiLocale),
-                        ]
-                      }
-                      return [
-                        value !== null ? fmt(Number(value)) : '\u2014',
-                        name === 'current' ? monthLabel(selectedMonth, uiLocale).split(' ')[0] : t('dashboard.balanceMedianLegend'),
-                      ]
-                    }}
-                    labelFormatter={(day) => t('dashboard.day', { day })}
-                    contentStyle={{
-                      background: 'var(--card)',
-                      color: 'var(--foreground)',
-                      border: '1px solid var(--border)',
-                      borderRadius: '0.75rem',
-                      boxShadow: '0 4px 12px rgba(0,0,0,0.08)',
-                      fontSize: '12px',
-                    }}
-                  />
-                  <Area
-                    type="monotone"
-                    dataKey="band"
-                    stroke="none"
-                    fill="#94A3B8"
-                    fillOpacity={0.22}
-                    dot={false}
-                    activeDot={false}
-                    connectNulls={false}
-                  />
-                  <Area
-                    type="monotone"
-                    dataKey="current"
-                    stroke="#10B981"
-                    strokeWidth={2}
-                    fill="url(#cumGrad)"
-                    dot={false}
-                    activeDot={{ r: 3, fill: '#10B981' }}
-                    connectNulls={false}
-                  />
-                  <Line
-                    type="monotone"
-                    dataKey={comparisonMonths.length === 1 ? 'comparison' : 'median'}
-                    stroke="#94A3B8"
-                    strokeWidth={2}
-                    strokeDasharray={comparisonMonths.length === 1 ? '5 3' : undefined}
-                    dot={false}
-                    activeDot={{ r: 3, fill: '#94A3B8' }}
-                    connectNulls={false}
-                  />
-                </ComposedChart>
-              </ResponsiveContainer>
-            ) : (
-              <p className="text-muted-foreground text-sm text-center py-12">{t('dashboard.noData')}</p>
-            )}
-          </div>
-          {!balanceHistoryLoading && lastCurrentPoint && (() => {
-            const footerDay = hoveredDay ?? lastDay
-            const point = cumulativeData.find(d => d.day === footerDay)
-            const comparisonValue = comparisonMonths.length === 1 ? point?.comparison : point?.median
-            const rawDelta = point?.current != null && comparisonValue != null
-              ? point.current - comparisonValue
-              : null
-            const formattedDelta = rawDelta == null ? '' : formatCurrency(Math.abs(rawDelta), userCurrency, locale)
-            const footerDelta = formattedDelta === formatCurrency(0, userCurrency, locale) ? 0 : rawDelta
-            return (
-              <div className="h-20 overflow-y-auto px-5 pb-4 pt-0 shrink-0">
-                {point && footerDelta != null && (
-                  <p className="text-xs text-muted-foreground">
-                    {t(comparisonMonths.length === 1 ? 'dashboard.balanceFlowVsMonth' : 'dashboard.balanceFlowVsMedian', {
-                      context: footerDelta > 0 ? 'above' : footerDelta < 0 ? 'below' : 'equal',
-                      day: point.day,
-                      month: monthLabel(comparisonMonths[0], uiLocale),
-                      median: mask(formatCurrency(comparisonValue, userCurrency, locale)),
-                      delta: mask(formattedDelta),
-                    })}
-                    {footerDelta !== 0 && (
-                      <>
-                        {' '}
-                        <span className={footerDelta > 0 ? 'text-emerald-600' : 'text-rose-500'} aria-hidden="true">
-                          {footerDelta > 0 ? '\u25B2' : '\u25BC'}
-                        </span>
-                      </>
-                    )}
-                  </p>
-                )}
-              </div>
-            )
-          })()}
-        </div>
+        {/* The month's spending split by category, as shares of the total */}
+        <CategorySpendingPieChart
+          categories={mergedCategories}
+          loading={spendingLoading}
+          currency={userCurrency}
+          locale={locale}
+          onCategoryClick={(categoryId) => {
+            const item = mergedCategories.find((c) => c.category_id === categoryId)
+            if (!item) return
+            setDrillDown({
+              title: t('dashboard.drillDownCategory', { category: item.category_name, month: monthLabelStr }),
+              category_id: categoryId,
+              type: 'debit',
+              from: monthStart,
+              to: monthEnd,
+            })
+          }}
+        />
       </div>
 
       {/* Goals Progress Widget */}

@@ -1,6 +1,6 @@
 import { useState, useMemo } from 'react'
 import { getAccountName } from '@/lib/account-utils'
-import { useParams, Link } from 'react-router-dom'
+import { useParams, Link, useLocation } from 'react-router-dom'
 import { useTranslation } from 'react-i18next'
 import { useDisplayLocale, useDateLocale } from '@/hooks/use-display-locale'
 import { useQuery, useQueries, useInfiniteQuery, useMutation, useQueryClient } from '@tanstack/react-query'
@@ -11,18 +11,19 @@ import { applyTransactionToBalance, excludeMaterializedProjections, mergeRunning
 import { invalidateFinancialQueries } from '@/lib/invalidate-queries'
 import { shouldShowPendingBadge } from '@/lib/transaction-status'
 import { isTransferTransaction } from '@/lib/transaction-transfer'
-import { closeDateForBill, isOpenCycleWindow } from '@/lib/credit-card-cycle'
+import { billRange, billWindowForMonth, closeDateForBill, isBillPaid, isOpenCycleWindow } from '@/lib/credit-card-cycle'
 import { toast } from 'sonner'
 import type { CreditCardBill, ProjectedTransaction, Transaction } from '@/types'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Button } from '@/components/ui/button'
-import { ArrowLeft, ArrowLeftRight, CalendarClock, ChevronLeft, ChevronRight, Clock, EyeClosed, HelpCircle, Paperclip, Pencil, Plus, X } from 'lucide-react'
+import { ArrowLeft, ArrowLeftRight, ChevronLeft, ChevronRight, Clock, EyeClosed, HelpCircle, Paperclip, Pencil, Plus } from 'lucide-react'
 import { MobileTransactionRow } from '@/components/mobile-transaction-row'
 import { transactionDescription } from '@/lib/transaction-description'
 import { CategoryIcon } from '@/components/category-icon'
 import { CategorySplitBadge, TransactionCategoryIcon } from '@/components/category-lines-display'
 import { isSplitByCategory, projectedSplitSource } from '@/lib/category-lines'
 import { ProjectedTransactionBadge } from '@/components/projected-transaction-badge'
+import { projectedInstallmentToTransaction } from '@/lib/projected-installments'
 import { TransactionDialog, type TransactionSavePayload } from '@/components/transaction-dialog'
 import { extractApiError } from '@/lib/api-errors'
 import { TransferDialog } from '@/components/transfer-dialog'
@@ -170,22 +171,6 @@ function creditCardCycleLabel(
   return format(bill, 'MMM yyyy', { locale: dateFnsLocale })
 }
 
-/** Build the [start, end] range a credit-card transaction would belong to
- * when the cycle is anchored on a real bill (issue #92). The bill's due_date
- * is the period end; the start is the day after the previous bill's due_date,
- * which is when the post-close cycle begins. For the oldest known bill we
- * fall back to a wide window so any older purchases still show up. */
-function rangeForBill(
-  bill: CreditCardBill,
-  prevBill: CreditCardBill | null,
-): { start: string; end: string } {
-  const end = bill.due_date
-  const start = prevBill
-    ? format(addDays(parseISO(prevBill.due_date + 'T00:00:00'), 1), 'yyyy-MM-dd')
-    : format(addDays(parseISO(bill.due_date + 'T00:00:00'), -45), 'yyyy-MM-dd')
-  return { start, end }
-}
-
 
 /** Return the [start, end] dates of the billing cycle that CONTAINS `reference`.
  * Brazilian convention: a transaction ON the close day belongs to the NEXT
@@ -231,6 +216,15 @@ function creditCardCycleBoundaries(
   }
 }
 
+/** A bar of the bill timeline strip. `future` marks a bill that only exists
+ * because of projected parcels. */
+interface TimelineCycle {
+  start: string
+  end: string
+  bill?: CreditCardBill
+  future?: boolean
+}
+
 function formatDateStr(dateStr: string, locale = 'pt-BR') {
   return new Date(dateStr + 'T00:00:00').toLocaleDateString(locale)
 }
@@ -274,6 +268,14 @@ type TxWithBalance = Transaction & { runningBalance: number }
 
 export default function AccountDetailPage() {
   const { id } = useParams<{ id: string }>()
+  // The credit-cards list sends where to go back to (keeping its month) and
+  // the bill month it was showing; every other entry point goes back to
+  // accounts and opens on the upcoming bill.
+  const location = useLocation()
+  const navState = location.state as { backTo?: string; billMonth?: string } | null
+  const cameFromCreditCards = !!navState?.backTo?.startsWith('/credit-cards')
+  const backTo = cameFromCreditCards ? navState!.backTo! : '/accounts'
+  const requestedBillMonth = navState?.billMonth ?? null
   const { t, i18n } = useTranslation()
   const { mask, privacyMode, MASK } = usePrivacyMode()
   const { user } = useAuth()
@@ -326,13 +328,18 @@ export default function AccountDetailPage() {
     if (!bills) return []
     return [...bills].sort((a, b) => a.due_date.localeCompare(b.due_date))
   }, [bills])
-  // The bill, if any, the active filter currently corresponds to. We always
-  // set filterTo = bill.due_date when navigating to a bill, so the lookup is
-  // a simple equality check.
+  // Each bill's window (`billRange`: the cycle closing on it), oldest first.
+  const billRanges = useMemo(
+    () => billsAsc.map((b, i) => billRange(b, i > 0 ? billsAsc[i - 1] : null, account?.statement_close_day)),
+    [billsAsc, account?.statement_close_day],
+  )
+  // The bill, if any, the active filter currently corresponds to: the one
+  // whose window ends where the filter does. The initial view, the arrows,
+  // the timeline bars and plain cycle math all produce that same window.
   const activeBill = useMemo(() => {
-    if (!billsAsc.length) return null
-    return billsAsc.find(b => b.due_date === filterTo) ?? null
-  }, [billsAsc, filterTo])
+    const idx = billRanges.findIndex(r => r.end === filterTo)
+    return idx >= 0 ? billsAsc[idx] : null
+  }, [billsAsc, billRanges, filterTo])
   // True when the user is on the trailing in-progress cycle. Backend uses this
   // to exclude already-billed txs from the cycle window so they don't double-
   // count against the in-progress bar/total.
@@ -349,6 +356,18 @@ export default function AccountDetailPage() {
     const newestBill = billsAsc[billsAsc.length - 1]
     return isOpenCycleWindow(filterFrom, newestBill.due_date, account?.statement_close_day)
   }, [activeBill, billsAsc, filterFrom, account?.statement_close_day])
+  // Whether the bill on screen is paid. The statuses also cover a cycle the
+  // bank has not sent as a bill yet, so paying it shows before the bill
+  // arrives, as soon as the payment reaches the card.
+  const { data: billStatuses } = useQuery({
+    queryKey: ['accounts', id, 'bill-statuses'],
+    queryFn: () => accounts.billStatuses(id!),
+    enabled: !!id && account?.type === 'credit_card',
+  })
+  const cycleIsPaid = isBillPaid(
+    billStatuses,
+    activeBill ? activeBill.due_date : filterTo ? dueDateForCycle(filterTo, account?.payment_due_day) : null,
+  )
 
   // A window this page computed, as opposed to one the user picked in the
   // date fields. Every cycle range here comes out of creditCardCycleBoundaries
@@ -364,6 +383,17 @@ export default function AccountDetailPage() {
     return cycle.start === filterFrom && cycle.end === filterTo
   }, [account?.statement_close_day, filterFrom, filterTo])
 
+  // The bill month (yyyy-MM) on screen when the view is exactly one bill.
+  // Every row listed there sits in that bill, so the edit dialog starts its
+  // bill month selector on it; a hand-picked range has no single bill.
+  const viewBillMonth = !isCreditCard
+    ? null
+    : activeBill
+      ? activeBill.due_date.slice(0, 7)
+      : account?.statement_close_day && isCycleMathWindow && filterTo
+        ? dueDateForCycle(filterTo, account.payment_due_day)?.slice(0, 7) ?? null
+        : null
+
   const [cycleSource, setCycleSource] = useState<{ account: typeof account; bills: typeof bills } | null>(null)
   if (!cycleSource || cycleSource.account !== account || cycleSource.bills !== bills) {
     setCycleSource({ account, bills })
@@ -371,45 +401,38 @@ export default function AccountDetailPage() {
       const today = format(new Date(), 'yyyy-MM-dd')
       const upcomingIndex = billsAsc.findIndex(b => b.due_date >= today)
       const upcoming = billsAsc[upcomingIndex]
-      const range = upcoming
-        ? rangeForBill(upcoming, upcomingIndex > 0 ? billsAsc[upcomingIndex - 1] : null)
-        : billsAsc.length > 0 && account.statement_close_day
-          ? creditCardCycleBoundaries(account.statement_close_day, new Date())
-          : defaultCycleForCreditCard(account.statement_close_day, account.payment_due_day, new Date())
+      const range = requestedBillMonth
+        ? billWindowForMonth(requestedBillMonth, account.statement_close_day, account.payment_due_day, billsAsc)
+        : upcoming
+        ? billRanges[upcomingIndex]
+        // No delivered bill is due yet: the cycle of the next due date, the
+        // bill the user is here to pay even before the provider sends it.
+        : defaultCycleForCreditCard(account.statement_close_day, account.payment_due_day, new Date())
       setFilterFrom(range.start)
       setFilterTo(range.end)
     }
   }
 
   const shiftCycleBy = (direction: -1 | 1) => {
+    if (direction === 1 && atLastCycle) return
     setFilterTouched(true)
-    // Bill-aware nav: step through the bills list when we have it, so prev/next
+    // Bill-aware nav: on a bill, step through the bills list, so prev/next
     // mirrors the bank's actual statements (handles dynamic close days).
-    if (billsAsc.length > 0) {
-      const currentIdx = activeBill
-        ? billsAsc.indexOf(activeBill)
-        : billsAsc.length // viewing in-progress cycle past the newest bill
-      const newIdx = currentIdx + direction
+    if (activeBill) {
+      const newIdx = billsAsc.indexOf(activeBill) + direction
       if (newIdx >= 0 && newIdx < billsAsc.length) {
-        const next = billsAsc[newIdx]
-        const prev = newIdx > 0 ? billsAsc[newIdx - 1] : null
-        const { start, end } = rangeForBill(next, prev)
+        const { start, end } = billRanges[newIdx]
         setFilterFrom(start)
         setFilterTo(end)
         return
       }
-      // Stepping forward past the newest bill = the in-progress cycle.
-      // Use the full cycle-math range [prev_close, next_close-1] so a tx
-      // dated on the previous close (Brazilian convention: belongs to the
-      // NEXT cycle) shows up. The backend filters bill_id IS NULL in this
-      // path so already-billed txs don't double-count against the bar.
-      if (newIdx === billsAsc.length && account?.statement_close_day) {
-        const cm = creditCardCycleBoundaries(account.statement_close_day, new Date())
-        setFilterFrom(cm.start)
-        setFilterTo(cm.end)
-        return
-      }
     }
+    // Otherwise one cycle at a time by cycle math [prev_close, next_close-1]
+    // from the window on screen. Forward from the newest bill that is the
+    // cycle right after it: a closed cycle whose bill the provider has not
+    // delivered yet, or the open one. Back from there it lands on the newest
+    // bill's window, which is recognized as that bill. The backend filters
+    // bill_id IS NULL on bill-less windows so billed txs don't double-count.
     if (account?.type === 'credit_card' && account?.statement_close_day) {
       const ref = direction === -1
         ? new Date(parseISO(filterFrom + 'T00:00:00').getTime() - 86400000)
@@ -467,15 +490,42 @@ export default function AccountDetailPage() {
   // bill's actual due_date — so the bars match the bank statement-for-statement
   // even when the close day shifts month to month (issue #92). Otherwise we
   // fall back to local cycle math.
-  const timelineCycles: { start: string; end: string; bill?: CreditCardBill }[] = useMemo(() => {
+  // Every parcel still to come (no window), so the strip can run on to the
+  // bill of the last one.
+  const { data: allProjectedInstallments } = useQuery({
+    queryKey: ['accounts', id, 'projected-installments', 'all'],
+    queryFn: () => accounts.projectedInstallments(id!),
+    enabled: !!id && account?.type === 'credit_card',
+  })
+  const lastProjectedDue = useMemo(() => {
+    const dues = (allProjectedInstallments ?? []).map(p => p.effective_date).sort()
+    return dues.length > 0 ? dues[dues.length - 1] : null
+  }, [allProjectedInstallments])
+
+  const timelineCycles: TimelineCycle[] = useMemo(() => {
     if (!account || account.type !== 'credit_card') return []
+    // Bills that only exist because of projected parcels follow the past
+    // ones, up to the bill the last parcel is expected on. Laying them out
+    // takes a close day, like the in-progress cycle.
+    const withFuture = (cycles: TimelineCycle[]): TimelineCycle[] => {
+      const closeDay = account.statement_close_day
+      if (!closeDay || !lastProjectedDue || cycles.length === 0) return cycles
+      const lastMonth = lastProjectedDue.slice(0, 7)
+      const out = [...cycles]
+      for (let i = 0; i < 12; i++) {
+        const prev = out[out.length - 1]
+        const due = dueDateForCycle(prev.end, account.payment_due_day)
+        if (!due || due.slice(0, 7) >= lastMonth) break
+        const dayAfter = new Date(parseISO(prev.end + 'T00:00:00').getTime() + 86400000)
+        out.push({ ...creditCardCycleBoundaries(closeDay, dayAfter), future: true })
+      }
+      return out
+    }
 
     if (billsAsc.length > 0) {
-      const cycles: { start: string; end: string; bill?: CreditCardBill }[] = []
+      const cycles: TimelineCycle[] = []
       for (let i = 0; i < billsAsc.length; i++) {
-        const b = billsAsc[i]
-        const prev = i > 0 ? billsAsc[i - 1] : null
-        cycles.push({ ...rangeForBill(b, prev), bill: b })
+        cycles.push({ ...billRanges[i], bill: billsAsc[i] })
       }
       // The current in-progress cycle (no bill yet) is ALWAYS a trailing
       // bar when the account has any bills — charges accrue to the next
@@ -486,22 +536,47 @@ export default function AccountDetailPage() {
       // on the previous close (which belongs to the NEXT cycle per
       // Brazilian convention) shows up. The backend's `bill_id IS NULL`
       // filter prevents already-billed txs from leaking in.
+      // Cycles that already closed but whose bill the provider has not
+      // delivered yet (it can take days after the close) sit between the
+      // newest bill and the open cycle, and get a bar of their own: without
+      // them the strip jumped from the newest bill straight to the open cycle
+      // and the bill due this month was missing.
       if (account.statement_close_day) {
-        cycles.push(creditCardCycleBoundaries(account.statement_close_day, new Date()))
+        const closeDay = account.statement_close_day
+        const open = creditCardCycleBoundaries(closeDay, new Date())
+        let next = creditCardCycleBoundaries(
+          closeDay, addDays(parseISO(billRanges[billRanges.length - 1].end + 'T00:00:00'), 1),
+        )
+        for (let i = 0; i < 3 && next.start < open.start; i++) {
+          cycles.push(next)
+          next = creditCardCycleBoundaries(closeDay, addDays(parseISO(next.end + 'T00:00:00'), 1))
+        }
+        cycles.push(open)
       }
-      return cycles.slice(isMobile ? -4 : -6)
+      return withFuture(cycles.slice(isMobile ? -4 : -6))
     }
 
     if (!account.statement_close_day) return []
-    const cycles: { start: string; end: string }[] = []
+    const cycles: TimelineCycle[] = []
     let ref = new Date()
     for (let i = 0; i < (isMobile ? 4 : 6); i++) {
       const c = creditCardCycleBoundaries(account.statement_close_day, ref)
       cycles.unshift(c)
       ref = new Date(parseISO(c.start + 'T00:00:00').getTime() - 86400000)
     }
-    return cycles
-  }, [account, billsAsc, isMobile])
+    return withFuture(cycles)
+  }, [account, billsAsc, billRanges, isMobile, lastProjectedDue])
+
+  // The furthest cycle the next arrow can reach: the last one the strip
+  // shows, which is the open cycle or, when installments are projected
+  // further ahead, the bill the last of them falls on. Every cycle after it
+  // is empty. Without a close day there is no open cycle in the strip to
+  // stop at, so the arrow stays free.
+  const lastCycleEnd = useMemo(() => {
+    if (!account?.statement_close_day || timelineCycles.length === 0) return null
+    return timelineCycles.reduce((max, c) => (c.end > max ? c.end : max), timelineCycles[0].end)
+  }, [account?.statement_close_day, timelineCycles])
+  const atLastCycle = lastCycleEnd != null && filterTo >= lastCycleEnd
 
   const timelineQueries = useQueries({
     queries: timelineCycles.map(c => ({
@@ -566,6 +641,21 @@ export default function AccountDetailPage() {
     },
     enabled: !!id && account?.type === 'credit_card',
   })
+
+  // Parcels of a card purchase the bank has not sent yet (some connectors
+  // only send a parcel once it is billed). Same window as the summary, which
+  // already counts them in the bill total; here they become virtual rows
+  // with the "projected" badge.
+  const { data: projectedInstallments } = useQuery({
+    queryKey: ['accounts', id, 'projected-installments', { bill_id: activeBill?.id, from: filterFrom, to: filterTo }],
+    queryFn: () => accounts.projectedInstallments(id!, filterFrom || undefined, filterTo || undefined, activeBill?.id),
+    enabled: !!id && account?.type === 'credit_card',
+  })
+  const cycleItems = useMemo((): Transaction[] | undefined => {
+    if (!cycleTxData?.items) return undefined
+    const projected = (projectedInstallments ?? []).map(projectedInstallmentToTransaction)
+    return [...cycleTxData.items, ...projected]
+  }, [cycleTxData, projectedInstallments])
 
   // Any other account pages through the period newest first. Each row
   // carries the balance right after it, which the server walks over the
@@ -792,9 +882,9 @@ export default function AccountDetailPage() {
   //   (answers "how much have I spent this cycle", ignores bill payments/transfers)
   const chartData = useMemo(() => {
     if (isCreditCard) {
-      if (!cycleTxData?.items) return []
+      if (!cycleItems) return []
       const byDay = new Map<string, number>()
-      for (const tx of cycleTxData.items) {
+      for (const tx of cycleItems) {
         if (tx.type !== 'debit') continue
         if (tx.source === 'opening_balance') continue
         if (tx.transfer_pair_id) continue
@@ -848,11 +938,11 @@ export default function AccountDetailPage() {
       const balance = usePrimary ? (point.balance_primary ?? point.balance) : point.balance
       return { label: formatDateStr(point.date, dateLocale), date: point.date, balance: balance + projected }
     })
-  }, [isCreditCard, cycleTxData, runningBalanceSeries, projectedRows, filterFrom, filterTo, dateLocale, usePrimary, displayCurrency, activeBill])
+  }, [isCreditCard, cycleItems, runningBalanceSeries, projectedRows, filterFrom, filterTo, dateLocale, usePrimary, displayCurrency, activeBill])
 
   const ccRunningTotal = useMemo((): TxWithBalance[] => {
-    if (!isCreditCard || !cycleTxData?.items) return []
-    const ascending = [...cycleTxData.items].sort(
+    if (!isCreditCard || !cycleItems) return []
+    const ascending = [...cycleItems].sort(
       (a, b) => new Date(a.date).getTime() - new Date(b.date).getTime(),
     )
     let running = 0
@@ -866,7 +956,7 @@ export default function AccountDetailPage() {
       return { ...tx, runningBalance: running }
     })
     return withBalance.reverse()
-  }, [cycleTxData, isCreditCard, usePrimary, displayCurrency])
+  }, [cycleItems, isCreditCard, usePrimary, displayCurrency])
 
   // Merged list: real transactions, pending rows, and virtual recurring
   // projections. The newest row is the forecast at the end of the range,
@@ -895,7 +985,6 @@ export default function AccountDetailPage() {
   const resolvedDefaultRange = account?.type === 'credit_card'
     ? defaultCycleForCreditCard(account.statement_close_day, account.payment_due_day, new Date())
     : { start: defaultFrom(), end: defaultTo() }
-  const hasFilters = filterFrom !== resolvedDefaultRange.start || filterTo !== resolvedDefaultRange.end
 
   // The mobile transaction view is intentionally grouped by day so the date
   // remains visible without spending a full column on every row.
@@ -943,11 +1032,11 @@ export default function AccountDetailPage() {
       <div className="mb-6 space-y-4">
         {/* Breadcrumb */}
         <Link
-          to="/accounts"
+          to={backTo}
           className="inline-flex items-center text-xs font-medium text-muted-foreground hover:text-foreground transition-colors"
         >
           <ArrowLeft className="h-3.5 w-3.5 mr-1" />
-          {t('accounts.backToAccounts')}
+          {cameFromCreditCards ? t('creditCards.backToCreditCards') : t('accounts.backToAccounts')}
         </Link>
 
         {/* Title row */}
@@ -960,7 +1049,16 @@ export default function AccountDetailPage() {
               <span className="text-xs font-medium text-muted-foreground">
                 {t(`accounts.type${account.type.split('_').map(s => s[0].toUpperCase() + s.slice(1)).join('')}`, account.type)}
               </span>
-              {isCreditCard && account.next_due_date && (() => {
+              {isCreditCard && cycleIsPaid ? (
+                // The bill on screen is paid: say so instead of counting down
+                // to a due date that no longer asks for anything.
+                <>
+                  <span className="text-muted-foreground text-xs">·</span>
+                  <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 dark:bg-emerald-500/20 text-emerald-700 dark:text-emerald-400">
+                    {t('accounts.billPaid')}
+                  </span>
+                </>
+              ) : isCreditCard && account.next_due_date && (() => {
                 const d = daysUntil(account.next_due_date)
                 if (d > 7) return null
                 const cfg = d < 0
@@ -1060,8 +1158,9 @@ export default function AccountDetailPage() {
               </Popover>
               <button
                 type="button"
-                className="h-8 w-8 flex items-center justify-center rounded-lg border border-border bg-card text-muted-foreground hover:border-border hover:text-foreground transition-all"
+                className="h-8 w-8 flex items-center justify-center rounded-lg border border-border bg-card text-muted-foreground hover:border-border hover:text-foreground transition-all disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:text-muted-foreground"
                 onClick={() => shiftCycleBy(1)}
+                disabled={atLastCycle}
                 title={t('accounts.nextCycle')}
               >
                 <ChevronRight size={16} />
@@ -1086,31 +1185,6 @@ export default function AccountDetailPage() {
                 />
               </div>
             </>
-          )}
-          {hasFilters && (
-            <Button
-              variant="ghost"
-              size="sm"
-              className="text-muted-foreground hover:text-foreground min-h-[44px] min-w-[44px] px-3 shrink-0"
-              onClick={() => {
-                setFilterTouched(false)
-                if (account?.type === 'credit_card') {
-                  const { start, end } = defaultCycleForCreditCard(
-                    account.statement_close_day,
-                    account.payment_due_day,
-                    new Date(),
-                  )
-                  setFilterFrom(start)
-                  setFilterTo(end)
-                } else {
-                  setFilterFrom(defaultFrom())
-                  setFilterTo(defaultTo())
-                }
-              }}
-            >
-              <X className="h-3.5 w-3.5 sm:mr-1" />
-              <span className="hidden sm:inline">{t('transactions.clearFilters')}</span>
-            </Button>
           )}
           {isForeignCurrency && (
             <div className="ml-auto inline-flex rounded-lg border border-border bg-muted p-0.5 text-xs font-medium">
@@ -1194,7 +1268,9 @@ export default function AccountDetailPage() {
                         <div className="w-6 h-3 rounded-sm bg-muted animate-pulse" />
                       ) : (
                         <div
-                          className={`w-6 rounded-sm transition-colors ${isCurrent ? 'bg-rose-500' : c.total > 0 ? 'bg-rose-300 dark:bg-rose-500/40 group-hover:bg-rose-400' : 'bg-muted-foreground/20'}`}
+                          className={`w-6 rounded-sm transition-colors ${c.future
+                            ? `border border-dashed border-violet-400 ${isCurrent ? 'bg-violet-400/60' : 'bg-violet-300/40 group-hover:bg-violet-300/60'}`
+                            : isCurrent ? 'bg-rose-500' : c.total > 0 ? 'bg-rose-300 dark:bg-rose-500/40 group-hover:bg-rose-400' : 'bg-muted-foreground/20'}`}
                           style={{ height: `${heightPct}%` }}
                         />
                       )}
@@ -1205,6 +1281,11 @@ export default function AccountDetailPage() {
                     <p className={`text-[10px] sm:text-xs font-semibold tabular-nums ${isCurrent ? 'text-foreground' : 'text-muted-foreground'}`}>
                       {c.loading ? '—' : mask(formatCurrency(c.total, account.currency, locale))}
                     </p>
+                    {c.future && (
+                      <p className="text-[9px] font-semibold uppercase tracking-wide text-violet-600 dark:text-violet-300">
+                        {t('transactions.projected')}
+                      </p>
+                    )}
                   </button>
                 )
               })}
@@ -1235,6 +1316,7 @@ export default function AccountDetailPage() {
         // OR when the default bill is overdue (urgent, needs paying). Hide for
         // past bills the user can't act on.
         const dueSubtitle = (() => {
+          if (cycleIsPaid) return t('accounts.billPaid')
           if (dueIn == null) return null
           if (dueIn > 0) return t('accounts.dueIn', { count: dueIn })
           if (dueIn === 0) return t('accounts.dueToday')
@@ -1242,7 +1324,8 @@ export default function AccountDetailPage() {
           return null
         })()
         const dueSubtitleClass =
-          dueIn != null && dueIn < 0 ? 'text-rose-500'
+          cycleIsPaid ? 'text-emerald-600'
+          : dueIn != null && dueIn < 0 ? 'text-rose-500'
           : dueIn != null && dueIn <= 3 ? 'text-rose-500'
           : dueIn != null && dueIn <= 7 ? 'text-amber-600'
           : 'text-muted-foreground'
@@ -1743,15 +1826,6 @@ export default function AccountDetailPage() {
                                 <Clock size={12} className="text-amber-500" role="img" aria-label={t('transactions.pending')} />
                               </span>
                             )}
-                            {tx.effective_bill_date && (
-                              <span
-                                className="ml-2 inline-flex items-center gap-1 text-xs text-violet-600 dark:text-violet-400 font-normal bg-violet-50 dark:bg-violet-500/10 border border-violet-200 dark:border-violet-500/30 rounded px-1.5 py-0.5"
-                                title={t('transactions.billOverrideTooltip', 'Movida para a fatura com vencimento em {{date}}', { date: formatDateStr(tx.effective_bill_date, dateLocale) })}
-                              >
-                                <CalendarClock className="h-3 w-3" />
-                                {formatDateStr(tx.effective_bill_date, dateLocale)}
-                              </span>
-                            )}
                             {(tx.attachment_count ?? 0) > 0 && (
                               <Paperclip size={12} className="ml-2 inline text-muted-foreground" />
                             )}
@@ -1820,6 +1894,7 @@ export default function AccountDetailPage() {
           createMutation.reset()
         }}
         transaction={editingTx}
+        statementBillMonth={editingTx ? viewBillMonth : null}
         duplicateDraft={duplicateDraft}
         formResetKey={formResetKey}
         defaultAccountId={id}

@@ -19,6 +19,7 @@ const api = vi.hoisted(() => ({
   accounts: {
     get: vi.fn(),
     bills: vi.fn(),
+    billStatuses: vi.fn(),
     summary: vi.fn(),
     list: vi.fn(),
     update: vi.fn(),
@@ -73,6 +74,20 @@ const bills = [
   { id: 'bill-may', account_id: 'acc-1', external_id: 'b', due_date: '2026-05-10', total_amount: 280, currency: 'BRL', minimum_payment: null },
 ]
 
+/** What `/bill-statuses` says about a bill (null: one the bank has not sent). */
+function status(bill: (typeof bills)[number] | null, extra: { is_paid?: boolean }) {
+  return {
+    bill_id: bill?.id ?? null,
+    estimated: bill == null,
+    due_date: bill?.due_date ?? '',
+    closing_date: null,
+    total_amount: bill?.total_amount ?? 0,
+    paid_amount: extra.is_paid ? bill?.total_amount ?? 0 : 0,
+    remaining_amount: extra.is_paid ? 0 : bill?.total_amount ?? 0,
+    is_paid: extra.is_paid ?? false,
+  }
+}
+
 /** The cycle header. Matching on the month alone is ambiguous: the timeline
  *  bar for the same cycle carries the same text. */
 function cycleHeader() {
@@ -88,10 +103,12 @@ function txCalls() {
 
 beforeEach(() => {
   vi.clearAllMocks()
-  vi.setSystemTime(new Date('2026-09-08T12:00:00'))
+  // After the newest bill's due date, inside the cycle that follows it.
+  vi.setSystemTime(new Date('2026-05-20T12:00:00'))
   api.accounts.get.mockResolvedValue(account)
   api.accounts.bills.mockResolvedValue(bills)
   api.accounts.list.mockResolvedValue([account])
+  api.accounts.billStatuses.mockResolvedValue([])
   api.accounts.summary.mockResolvedValue({
     monthly_income: 0, monthly_expenses: 0, projected_income: 0, projected_expenses: 0,
   })
@@ -147,15 +164,16 @@ describe('credit card cycle window', () => {
     await waitFor(() => expect(txCalls().at(-1)!.bill_id).toBe('bill-may'))
 
     await user.click(cycleHeader())
-    await user.click(await screen.findByRole('button', { name: '5/10/2026' }))
-    await user.click(await screen.findByRole('button', { name: '15' }))
+    await user.click(await screen.findByRole('button', { name: '4/29/2026' }))
+    // The grid also shows 30 Mar; the last "30" is 30 Apr.
+    await user.click((await screen.findAllByRole('button', { name: '30' })).at(-1)!)
 
     await waitFor(() => {
       const last = txCalls().at(-1)!
-      expect(last.to).toBe('2026-05-15')
+      expect(last.to).toBe('2026-04-30')
       expect(last.bill_id).toBeUndefined()
       // The regression: this used to be `true`, and the R$280 bill's charges
-      // vanished from a window five days wider than the one that showed them.
+      // vanished from a window one day wider than the one that showed them.
       expect(last.unbilled_only).toBeUndefined()
     })
   })
@@ -165,11 +183,108 @@ describe('credit card cycle window', () => {
 
     await user.click(await screen.findByTitle('Previous cycle'))
     await user.click(cycleHeader())
-    await user.click(await screen.findByRole('button', { name: '5/10/2026' }))
-    await user.click(await screen.findByRole('button', { name: '15' }))
+    await user.click(await screen.findByRole('button', { name: '4/29/2026' }))
+    // The grid also shows 30 Mar; the last "30" is 30 Apr.
+    await user.click((await screen.findAllByRole('button', { name: '30' })).at(-1)!)
 
     // Before the fix this read "Jun 2026", naming the window after a bill it
     // has no claim to.
-    await waitFor(() => expect(cycleHeader().textContent).toMatch(/11 Apr - 15 May/i))
+    await waitFor(() => expect(cycleHeader().textContent).toMatch(/30 Mar - 30 Apr/i))
+  })
+})
+
+describe('a closed cycle whose bill the provider has not delivered yet', () => {
+  // June bill (due 2026-06-10) closed on 2026-05-30, but the newest bill the
+  // provider sent is May's. Today the open cycle is the July one.
+  beforeEach(() => {
+    vi.setSystemTime(new Date('2026-06-05T12:00:00'))
+  })
+
+  it('gets its own bar between the newest bill and the open cycle', async () => {
+    await renderPage()
+
+    await waitFor(() => {
+      const windows = api.accounts.summary.mock.calls.map(([, from, to]) => `${from}..${to}`)
+      expect(windows).toContain('2026-03-30..2026-04-29') // May bill
+      expect(windows).toContain('2026-04-30..2026-05-29') // June, not delivered
+      expect(windows).toContain('2026-05-30..2026-06-29') // July, open
+    })
+  })
+
+  it('opens on it, as the bill due this month', async () => {
+    await renderPage()
+
+    await waitFor(() => {
+      const last = txCalls().at(-1)!
+      expect(last.from).toBe('2026-04-30')
+      expect(last.to).toBe('2026-05-29')
+      expect(last.bill_id).toBeUndefined()
+      expect(last.unbilled_only).toBe(true)
+    })
+  })
+
+  it('is the step after the newest bill, not the open cycle', async () => {
+    const { user } = await renderPage()
+
+    await user.click(await screen.findByTitle('Previous cycle'))
+    await waitFor(() => expect(txCalls().at(-1)!.bill_id).toBe('bill-may'))
+
+    await user.click(await screen.findByTitle('Next cycle'))
+    await waitFor(() => expect(txCalls().at(-1)!.to).toBe('2026-05-29'))
+  })
+})
+
+describe('a paid bill', () => {
+  beforeEach(() => {
+    api.accounts.billStatuses.mockResolvedValue([
+      status(bills[0], { is_paid: true }),
+      status(bills[1], { is_paid: true }),
+      { ...status(null, {}), due_date: '2026-06-10' },
+    ])
+  })
+
+  it('reads Paid instead of counting down to its due date', async () => {
+    const { user } = await renderPage()
+
+    // The open cycle has no bill yet, so nothing is paid there.
+    expect(screen.queryByText('Paid')).toBeNull()
+
+    await user.click(await screen.findByTitle('Previous cycle'))
+    await waitFor(() => expect(txCalls().at(-1)!.bill_id).toBe('bill-may'))
+    expect((await screen.findAllByText('Paid')).length).toBeGreaterThan(0)
+  })
+
+  it('reads Paid on a cycle the bank has not sent as a bill yet', async () => {
+    api.accounts.billStatuses.mockResolvedValue([
+      status(bills[1], {}),
+      { ...status(null, { is_paid: true }), due_date: '2026-06-10', total_amount: 90, paid_amount: 90 },
+    ])
+    await renderPage()
+
+    // The open cycle, due 2026-06-10: paid before the bank sent its bill.
+    expect((await screen.findAllByText('Paid')).length).toBeGreaterThan(0)
+  })
+
+  it('keeps the countdown on a bill that is not paid', async () => {
+    api.accounts.billStatuses.mockResolvedValue([status(bills[1], {})])
+    // A day before the May bill is due, so the page opens on it.
+    vi.setSystemTime(new Date('2026-05-05T12:00:00'))
+    await renderPage()
+
+    await waitFor(() => expect(txCalls().at(-1)!.bill_id).toBe('bill-may'))
+    expect(screen.queryByText('Paid')).toBeNull()
+    expect((await screen.findAllByText('Due in 5 days')).length).toBeGreaterThan(0)
+  })
+})
+
+describe('the next-cycle arrow', () => {
+  it('stops at the open cycle when nothing is due after it', async () => {
+    const { user } = await renderPage()
+
+    const next = await screen.findByTitle('Next cycle')
+    await waitFor(() => expect(next).toBeDisabled())
+
+    await user.click(await screen.findByTitle('Previous cycle'))
+    await waitFor(() => expect(screen.getByTitle('Next cycle')).toBeEnabled())
   })
 })
