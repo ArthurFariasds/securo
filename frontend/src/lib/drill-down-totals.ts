@@ -9,6 +9,8 @@ export type DrillDownTotalsItem = {
   currency: string
   isPending: boolean
   isProjected: boolean
+  /** A card refund in an expense list: taken off the total, not added. */
+  offsetsTotal?: boolean
 }
 
 export type DrillDownTotals = {
@@ -40,11 +42,12 @@ export function sumDrillDownTotals(
 ): DrillDownTotals {
   return items.reduce<DrillDownTotals>(
     (totals, item) => {
-      const amount = item.currency === userCurrency
+      const magnitude = item.currency === userCurrency
         ? Math.abs(item.amount)
         : item.amountPrimary != null
           ? Math.abs(item.amountPrimary)
           : 0
+      const amount = item.offsetsTotal ? -magnitude : magnitude
 
       totals.absTotal += amount
       if (item.isProjected) totals.projectedTotal += amount

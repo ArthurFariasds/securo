@@ -727,6 +727,8 @@ export default function DashboardPage() {
             onClick={() => setDrillDown({
               title: t('dashboard.drillDownIncome', { month: monthLabelStr }),
               type: 'credit',
+              exclude_investment_yield: true,
+              card_refunds: 'exclude',
               from: monthStart,
               to: monthEnd,
             })}
@@ -755,6 +757,7 @@ export default function DashboardPage() {
             onClick={() => setDrillDown({
               title: t('dashboard.drillDownExpenses', { month: monthLabelStr }),
               type: 'debit',
+              card_refunds: 'offset',
               from: monthStart,
               to: monthEnd,
             })}

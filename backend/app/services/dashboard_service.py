@@ -17,6 +17,7 @@ from app.models.recurring_transaction import RecurringTransaction
 from app.schemas.dashboard import DashboardSummary, SpendingByCategory, MonthlyTrend, ProjectedCategoryLine, ProjectedTransaction, DailyBalance, DailyBaseline, BalanceHistory
 from app.services._query_filters import (
     counts_as_user_pnl,
+    is_investment_yield_row,
     line_amount,
     line_amount_primary,
     line_category_id,
@@ -381,6 +382,52 @@ async def get_summary(
                     projected_balance.get(claim.currency, 0.0) + float(claim.signed)
                 )
 
+    # What investment accounts earn is a return on money already in the
+    # balance, not income: the month's income leaves it out, the same rows
+    # the transaction lists hide (`is_investment_yield_row`). Forecast rows
+    # and recurring projections into those accounts follow the same rule.
+    #
+    # A credit on a credit card that still counts here (not a bill payment:
+    # those are paired or in a transfer-like category) is a refund. The
+    # card's bill nets it against the purchases, so the dashboard does too:
+    # it lowers expenses instead of passing as income, and the month's
+    # expenses match the sum of the cards' bills.
+    account_types = dict(
+        (await session.execute(
+            select(Account.id, Account.type).where(
+                Account.workspace_id == workspace_id,
+                Account.type.in_(("investment", "credit_card")),
+            )
+        )).all()
+    )
+    investment_account_ids = {i for i, t in account_types.items() if t == "investment"}
+    card_account_ids = {i for i, t in account_types.items() if t == "credit_card"}
+
+    def _is_investment_income(account_id, tx_type) -> bool:
+        return tx_type == "credit" and account_id in investment_account_ids
+
+    def _is_card_refund(account_id, tx_type) -> bool:
+        return tx_type == "credit" and account_id in card_account_ids
+
+    card_refund_row = and_(
+        Transaction.type == "credit",
+        Transaction.account_id.in_(
+            select(Account.id).where(
+                Account.workspace_id == workspace_id,
+                Account.type == "credit_card",
+            )
+        ),
+    )
+    income_row = and_(
+        Transaction.type == "credit", ~is_investment_yield_row(), ~card_refund_row,
+    )
+    income_amount = case((income_row, line_amount()), else_=0)
+    income_amount_primary = case((income_row, line_amount_primary()), else_=0)
+    card_refund_amount = case((card_refund_row, func.abs(line_amount())), else_=0)
+    card_refund_amount_primary = case(
+        (card_refund_row, func.abs(line_amount_primary())), else_=0,
+    )
+
     # Monthly income and expenses — exclude opening_balance so initial deposits
     # don't inflate the month's income figure. counts_as_user_pnl() skips
     # paired transfers, transfer-like categories AND settlement movements
@@ -390,8 +437,9 @@ async def get_summary(
     monthly_result = await session.execute(
         with_category_lines(
             select(
-                func.sum(case((Transaction.type == "credit", line_amount()), else_=0)),
+                func.sum(income_amount),
                 func.sum(case((Transaction.type == "debit", line_amount()), else_=0)),
+                func.sum(card_refund_amount),
             ).select_from(Transaction)
         )
         .where(
@@ -407,7 +455,7 @@ async def get_summary(
     )
     monthly_row = monthly_result.one()
     monthly_income = float(monthly_row[0] or 0)
-    monthly_expenses = float(monthly_row[1] or 0)
+    monthly_expenses = abs(float(monthly_row[1] or 0)) - float(monthly_row[2] or 0)
 
     if not filtered:
         # Subtract non-owner shares of the user's own split txs — they paid
@@ -453,16 +501,24 @@ async def get_summary(
         else await forecast_owner_share_fractions(session, user_id, forecast_transactions)
     )
     for proj in projections:
-        if proj["type"] == "credit":
+        if _is_investment_income(proj["account_id"], proj["type"]):
+            continue
+        if _is_card_refund(proj["account_id"], proj["type"]):
+            projected_monthly_expenses -= abs(proj["amount"])
+        elif proj["type"] == "credit":
             projected_monthly_income += proj["amount"]
         else:
             projected_monthly_expenses += proj["amount"]
     for tx in forecast_transactions:
+        if _is_investment_income(tx.account_id, tx.type):
+            continue
         pnl_ratio = user_pnl_ratio(tx)
         if not pnl_ratio:
             continue
         amount = float(tx.amount * pnl_ratio) * float(forecast_fractions.get(tx.id, 1))
-        if tx.type == "credit":
+        if _is_card_refund(tx.account_id, tx.type):
+            projected_monthly_expenses -= abs(amount)
+        elif tx.type == "credit":
             projected_monthly_income += amount
         else:
             projected_monthly_expenses += amount
@@ -567,15 +623,16 @@ async def get_summary(
     # Use real-only totals (without projections) to avoid double-counting;
     # projections are added separately below via convert().
     monthly_income_primary = real_monthly_income
-    monthly_expenses_primary = abs(real_monthly_expenses)
+    monthly_expenses_primary = real_monthly_expenses
 
     # Use amount_primary sums for more accurate multi-currency income/expenses.
     # Same posted-only rule as the native-currency totals above.
     primary_result = await session.execute(
         with_category_lines(
             select(
-                func.sum(case((Transaction.type == "credit", line_amount_primary()), else_=0)),
+                func.sum(income_amount_primary),
                 func.sum(case((Transaction.type == "debit", line_amount_primary()), else_=0)),
+                func.sum(card_refund_amount_primary),
             ).select_from(Transaction)
         )
         .where(
@@ -591,9 +648,11 @@ async def get_summary(
         )
     )
     primary_row = primary_result.one()
-    if primary_row[0] is not None or primary_row[1] is not None:
+    if any(value is not None for value in primary_row):
         monthly_income_primary = float(primary_row[0] or 0)
-        monthly_expenses_primary = abs(float(primary_row[1] or 0))
+        monthly_expenses_primary = (
+            abs(float(primary_row[1] or 0)) - float(primary_row[2] or 0)
+        )
 
     if not filtered:
         # Apply share-only offset in primary currency (FX-converted).
@@ -673,15 +732,21 @@ async def get_summary(
 
     # Add recurring projections to primary forecast totals (convert each)
     for proj in projections:
+        if _is_investment_income(proj["account_id"], proj["type"]):
+            continue
         proj_converted, _ = await convert(
             session, Decimal(str(proj["amount"])),
             proj["currency"], primary_currency,
         )
-        if proj["type"] == "credit":
+        if _is_card_refund(proj["account_id"], proj["type"]):
+            projected_expenses_primary -= abs(float(proj_converted))
+        elif proj["type"] == "credit":
             projected_income_primary += float(proj_converted)
         else:
             projected_expenses_primary += float(proj_converted)
     for tx in forecast_transactions:
+        if _is_investment_income(tx.account_id, tx.type):
+            continue
         pnl_ratio = user_pnl_ratio(tx)
         if not pnl_ratio:
             continue
@@ -695,7 +760,9 @@ async def get_summary(
         # Magnitude first: the owner's share can be negative, and abs() after
         # the fraction would flip it.
         forecast_converted = abs(forecast_converted) * forecast_fractions.get(tx.id, 1)
-        if tx.type == "credit":
+        if _is_card_refund(tx.account_id, tx.type):
+            projected_expenses_primary -= float(forecast_converted)
+        elif tx.type == "credit":
             projected_income_primary += float(forecast_converted)
         else:
             projected_expenses_primary += float(forecast_converted)
@@ -729,13 +796,15 @@ async def get_summary(
         projected_balance_primary=round(projected_balance_primary, 2),
         balance_date=cutoff.isoformat(),
         monthly_income=real_monthly_income,
-        monthly_expenses=abs(real_monthly_expenses),
+        # Card refunds are netted out of expenses; a month they outweigh
+        # spends nothing rather than a negative amount.
+        monthly_expenses=max(real_monthly_expenses, 0.0),
         monthly_income_primary=round(monthly_income_primary, 2),
-        monthly_expenses_primary=round(monthly_expenses_primary, 2),
+        monthly_expenses_primary=round(max(monthly_expenses_primary, 0.0), 2),
         projected_income=projected_monthly_income,
-        projected_expenses=abs(projected_monthly_expenses),
+        projected_expenses=max(projected_monthly_expenses, 0.0),
         projected_income_primary=round(projected_income_primary, 2),
-        projected_expenses_primary=round(projected_expenses_primary, 2),
+        projected_expenses_primary=round(max(projected_expenses_primary, 0.0), 2),
         accounts_count=accounts_count,
         pending_categorization=pending_categorization,
         pending_categorization_amount=pending_categorization_amount,

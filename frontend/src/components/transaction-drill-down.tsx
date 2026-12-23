@@ -25,6 +25,12 @@ export type DrillDownFilter = {
   // Scope to a set of accounts (e.g. the active collection's accounts).
   account_ids?: string[]
   type?: 'credit' | 'debit'
+  // Leave out what investment accounts earned, as the income card does.
+  exclude_investment_yield?: boolean
+  // Refunds on credit cards: the dashboard nets them against expenses, as
+  // the card's bill does. 'exclude' keeps them off an income list, 'offset'
+  // lists them in an expense list and subtracts them from its total.
+  card_refunds?: 'exclude' | 'offset'
   from?: string
   to?: string
 }
@@ -48,6 +54,8 @@ type DisplayItem = {
   transaction: Transaction | null
   /** Full amount of a split row when only one of its parts is listed. */
   partOf: number | null
+  /** A card refund in an expense list: subtracted from the total. */
+  offsetsTotal?: boolean
 }
 
 export function TransactionDrillDown({
@@ -80,6 +88,7 @@ export function TransactionDrillDown({
         to: filter?.to,
         limit: 200,
         user_pnl_only: true,
+        exclude_investment_yield: filter?.exclude_investment_yield,
       }),
     enabled: !!filter,
   })
@@ -112,14 +121,51 @@ export function TransactionDrillDown({
     () => new Map((accountsList ?? []).map((account) => [account.id, getAccountName(account)])),
     [accountsList],
   )
+  const investmentAccountIds = useMemo(
+    () => new Set((accountsList ?? []).filter((account) => account.type === 'investment').map((account) => account.id)),
+    [accountsList],
+  )
+  const cardAccountIds = useMemo(
+    () => new Set((accountsList ?? []).filter((account) => account.type === 'credit_card').map((account) => account.id)),
+    [accountsList],
+  )
+
+  // The card refunds an expense list nets out, on the cards in scope.
+  const refundAccountIds = useMemo(() => {
+    if (filter?.card_refunds !== 'offset') return []
+    const scope = filter.account_ids ?? (filter.account_id ? [filter.account_id] : null)
+    return [...cardAccountIds].filter((id) => !scope || scope.includes(id))
+  }, [filter, cardAccountIds])
+  const { data: refunds } = useQuery({
+    queryKey: ['drill-down', 'card-refunds', filter, refundAccountIds],
+    queryFn: () =>
+      transactionsApi.list({
+        category_id: filter?.category_id,
+        uncategorized: filter?.uncategorized,
+        account_ids: refundAccountIds,
+        type: 'credit',
+        from: filter?.from,
+        to: filter?.to,
+        limit: 200,
+        user_pnl_only: true,
+      }),
+    enabled: refundAccountIds.length > 0,
+  })
 
   // Merge real + projected transactions, filtering projected by drill-down criteria
   const displayItems = useMemo((): DisplayItem[] => {
     const items: DisplayItem[] = []
+    const isCardRefund = (type: string, accountId: string | null | undefined) =>
+      type === 'credit' && !!accountId && cardAccountIds.has(accountId)
     const accountNameOf = (accountId: string | null | undefined) =>
       (accountId && accountNames.get(accountId)) || null
 
-    for (const tx of data?.items ?? []) {
+    const realRows = [
+      ...(data?.items ?? []).map((tx) => ({ tx, offsetsTotal: false })),
+      ...(refundAccountIds.length ? refunds?.items ?? [] : []).map((tx) => ({ tx, offsetsTotal: true })),
+    ]
+    for (const { tx, offsetsTotal } of realRows) {
+      if (filter?.card_refunds === 'exclude' && isCardRefund(tx.type, tx.account_id)) continue
       // A split row listed under one category counts only its part there,
       // the same share the report it was opened from counted.
       const isPart = tx.matched_amount != null
@@ -127,6 +173,7 @@ export function TransactionDrillDown({
         ? tx.category_lines?.find((line) => line.category_id === filter?.category_id)
         : undefined
       items.push({
+        offsetsTotal,
         key: tx.id,
         description: tx.description,
         date: tx.date,
@@ -150,7 +197,18 @@ export function TransactionDrillDown({
 
     for (const pt of projectedTxs ?? []) {
       // Filter projected txs by drill-down criteria
-      if (filter?.type && pt.type !== filter.type) continue
+      const refundHere = isCardRefund(pt.type, pt.account_id)
+      const offsetsTotal = filter?.card_refunds === 'offset' && refundHere
+        && refundAccountIds.includes(pt.account_id as string)
+      if (filter?.type && pt.type !== filter.type && !offsetsTotal) continue
+      if (filter?.card_refunds === 'exclude' && refundHere) continue
+      const push = (item: DisplayItem) => items.push(offsetsTotal ? { ...item, offsetsTotal } : item)
+      if (
+        filter?.exclude_investment_yield
+        && pt.type === 'credit'
+        && pt.account_id
+        && investmentAccountIds.has(pt.account_id)
+      ) continue
       // A projected card parcel names which parcel it is, like the bank's own.
       const description = pt.installment_number != null && pt.total_installments != null
         ? `${pt.description} ${pt.installment_number}/${pt.total_installments}`
@@ -173,7 +231,7 @@ export function TransactionDrillDown({
         const share = counted.reduce((sum, part) => sum + part.amount, 0)
         if (!share) continue
         const ratio = pt.amount ? share / Math.abs(pt.amount) : 0
-        items.push({
+        push({
           key: `proj-${pt.installment_id ?? pt.recurring_id}-${pt.date}`,
           description,
           date: pt.date,
@@ -196,7 +254,7 @@ export function TransactionDrillDown({
       if (matchedParts.length) {
         const share = matchedParts.reduce((sum, part) => sum + part.amount, 0)
         const ratio = pt.amount ? share / Math.abs(pt.amount) : 0
-        items.push({
+        push({
           key: `proj-${pt.installment_id ?? pt.recurring_id}-${pt.date}`,
           description,
           date: pt.date,
@@ -217,7 +275,7 @@ export function TransactionDrillDown({
         continue
       }
 
-      items.push({
+      push({
         key: `proj-${pt.installment_id ?? pt.recurring_id}-${pt.date}`,
         description,
         date: pt.date,
@@ -239,7 +297,7 @@ export function TransactionDrillDown({
 
     items.sort((a, b) => a.date.localeCompare(b.date))
     return items
-  }, [data, projectedTxs, filter, accountNames])
+  }, [data, refunds, projectedTxs, filter, accountNames, investmentAccountIds, cardAccountIds, refundAccountIds])
 
   // Close on Escape, unless the key belongs to a dialog opened from the
   // panel (Radix marks the Escape it handled as defaultPrevented).

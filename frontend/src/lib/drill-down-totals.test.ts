@@ -76,6 +76,20 @@ describe('sumDrillDownTotals', () => {
     ], 'USD')).toMatchObject({ absTotal: 200, postedTotal: 200 })
   })
 
+  it('takes card refunds off an expense total, in their own bucket', () => {
+    expect(sumDrillDownTotals([
+      row({ amount: 300 }),
+      row({ amount: 50, offsetsTotal: true }),
+      row({ amount: 200, isPending: true }),
+      row({ amount: 20, isPending: true, offsetsTotal: true }),
+    ], 'USD')).toEqual({
+      absTotal: 430,
+      postedTotal: 250,
+      pendingTotal: 180,
+      projectedTotal: 0,
+    })
+  })
+
   it('returns zeroes for an empty panel', () => {
     expect(sumDrillDownTotals([], 'USD')).toEqual({
       absTotal: 0,
