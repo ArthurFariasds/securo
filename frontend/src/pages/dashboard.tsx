@@ -113,26 +113,24 @@ export default function DashboardPage() {
   ))
   const [calendarSelectedDate, setCalendarSelectedDate] = useState<string>(() => searchParams.get('day') ?? '')
 
-  const prevSearchRef = useRef<string | null>(null)
   const searchParamsRef = useRef(searchParams)
-  searchParamsRef.current = searchParams
-
-  // Sync state from URL when navigating (e.g. back/forward button)
+  // Kept current from an effect, not during render. Declared before the
+  // effects that read it, so it is up to date by the time they run.
   useEffect(() => {
-    const search = searchParams.toString()
-    if (prevSearchRef.current === search) return
-    const isInitial = prevSearchRef.current === null
-    prevSearchRef.current = search
+    searchParamsRef.current = searchParams
+  }, [searchParams])
 
-    const parsedMonth = parseMonthFromParams(searchParams)
-    if (parsedMonth) {
-      setSelectedMonth(parsedMonth)
-    } else if (!isInitial) {
-      setSelectedMonth(currentMonth())
-    }
+  // Sync state from URL when navigating (e.g. back/forward button),
+  // adjusted while rendering rather than from an effect. The initial URL
+  // already seeded the state above, so the first search is the baseline.
+  const search = searchParams.toString()
+  const [syncedSearch, setSyncedSearch] = useState(search)
+  if (syncedSearch !== search) {
+    setSyncedSearch(search)
+    setSelectedMonth(parseMonthFromParams(searchParams) ?? currentMonth())
     setTxViewMode(searchParams.get('view') === 'calendar' ? 'calendar' : 'list')
     setCalendarSelectedDate(searchParams.get('day') ?? '')
-  }, [searchParams])
+  }
 
   // Sync selectedMonth and the transactions view back to URL
   useEffect(() => {
@@ -457,7 +455,13 @@ export default function DashboardPage() {
 
   const [txPage, setTxPage] = useState(1)
   const [txSortDesc, setTxSortDesc] = useState(true)
-  useEffect(() => setTxPage(1), [selectedMonth])
+  // Back to the first page when the month changes, adjusted while
+  // rendering rather than from an effect (no extra render pass).
+  const [txPageMonth, setTxPageMonth] = useState(selectedMonth)
+  if (txPageMonth !== selectedMonth) {
+    setTxPageMonth(selectedMonth)
+    setTxPage(1)
+  }
 
   type DisplayRow = {
     key: string

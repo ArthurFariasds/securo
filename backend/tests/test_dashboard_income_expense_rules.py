@@ -85,13 +85,16 @@ async def test_card_refunds_lower_expenses_instead_of_counting_as_income(
 
 
 @pytest.mark.asyncio
-async def test_card_refunds_never_make_expenses_negative(session, test_user, test_workspace):
+async def test_card_refunds_that_outweigh_purchases_net_below_zero(
+    session, test_user, test_workspace,
+):
+    """Like the bill, which shows a credit balance: the sign is kept."""
     card = await _account(session, test_user, test_workspace, "credit_card")
     await _tx(session, card, "40", type_="debit")
     await _tx(session, card, "100")
 
     summary = await get_summary(session, test_workspace.id, test_user.id)
 
-    assert summary.monthly_expenses == 0
-    assert summary.monthly_expenses_primary == 0
+    assert summary.monthly_expenses == pytest.approx(-60)
+    assert summary.monthly_expenses_primary == pytest.approx(-60)
     assert summary.monthly_income == 0

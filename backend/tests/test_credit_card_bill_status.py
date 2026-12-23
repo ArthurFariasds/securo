@@ -8,6 +8,7 @@ whole total off as an "intermediate payment", and the bill read as empty.
 """
 
 import uuid
+from collections.abc import Sequence
 from datetime import date, datetime, timezone
 from decimal import Decimal
 
@@ -38,7 +39,7 @@ async def _card(session: AsyncSession, user_id) -> Account:
 
 async def _bill(
     session: AsyncSession, user_id, account_id, due: date, total: str,
-    *, closing: date | None = None, payments: list[tuple[date, str]] = (),
+    *, closing: date | None = None, payments: Sequence[tuple[date, str]] = (),
 ) -> CreditCardBill:
     raw = {"payments": [
         {"id": str(uuid.uuid4()), "paymentDate": f"{d.isoformat()}T00:00:00.000Z", "amount": float(a)}

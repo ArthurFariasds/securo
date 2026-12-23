@@ -116,16 +116,20 @@ async def project_missing_installments(
         )
     )).scalar()
 
-    latest: dict[tuple, Transaction] = {}
+    # The newest parcel of each series, with its number and count (the
+    # query only returns rows that have both).
+    latest: dict[tuple, tuple[Transaction, int, int]] = {}
     for tx in rows:
+        if tx.installment_number is None or tx.total_installments is None:
+            continue
         key = _series_key(tx)
         current = latest.get(key)
-        if current is None or tx.installment_number > current.installment_number:
-            latest[key] = tx
+        if current is None or tx.installment_number > current[1]:
+            latest[key] = (tx, tx.installment_number, tx.total_installments)
 
     projections: list[ProjectedInstallment] = []
-    for tx in latest.values():
-        if tx.installment_number >= tx.total_installments:
+    for tx, installment_number, total_installments in latest.values():
+        if installment_number >= total_installments:
             continue
         amount = (
             tx.amount if tx.currency == account.currency
@@ -133,8 +137,8 @@ async def project_missing_installments(
         )
         base_due = tx.effective_bill_date or tx.effective_date or tx.date
         category = tx.category
-        for number in range(tx.installment_number + 1, tx.total_installments + 1):
-            step = number - tx.installment_number
+        for number in range(installment_number + 1, total_installments + 1):
+            step = number - installment_number
             due = add_months(base_due, step)
             if account.payment_due_day:
                 due = _with_day(due, account.payment_due_day)
@@ -150,7 +154,7 @@ async def project_missing_installments(
                 date=add_months(tx.date, step),
                 effective_date=due,
                 installment_number=number,
-                total_installments=tx.total_installments,
+                total_installments=total_installments,
                 installment_total_amount=tx.installment_total_amount,
                 installment_purchase_date=tx.installment_purchase_date,
                 category_id=tx.category_id,

@@ -231,7 +231,10 @@ async def card_bill_statuses(
         statuses.append(status)
 
     if statuses:
-        ledger = await card_payments(session, card.id, statuses[0].closing_date)
+        # Every status above gets a closing date; the due date only keeps
+        # the type honest.
+        since = statuses[0].closing_date or statuses[0].due_date
+        ledger = await card_payments(session, card.id, since)
         assign_payments(statuses, ledger, provider_bill_payments(bills_asc))
     return statuses
 

@@ -24,6 +24,10 @@ FILTERS = {"counts_as_pnl", "counts_as_user_pnl", "is_transfer", "is_not_transfe
 WHOLE_ROW: dict[tuple[str, str], str] = {
     ("app/services/_query_filters.py", "is_transfer_row"):
         "list filter; split rows are matched through any_line_in",
+    ("app/services/_query_filters.py", "is_not_transfer_row"):
+        "list filter; the negation of is_transfer_row, lines matched through any_line_in",
+    ("app/services/investment_account_service.py", "_account_yield"):
+        "a yield is what moved the balance, which is judged per row, not per part",
     ("app/services/_query_filters.py", "counts_as_user_pnl_row"):
         "list filter; split rows are matched through their lines",
     ("app/services/_query_filters.py", "owner_split_offset_pnl"):

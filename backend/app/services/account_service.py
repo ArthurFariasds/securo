@@ -441,6 +441,8 @@ async def get_credit_card_bills_with_status(
     if bills is None or not bills:
         return bills if bills is None else []
     account = await get_account(session, account_id, workspace_id)
+    if account is None:
+        return None
     bills_asc = sorted(bills, key=lambda b: b.due_date)
     statuses = await card_bill_statuses(
         session, account, workspace_id,

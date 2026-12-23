@@ -86,7 +86,7 @@ async def list_investment_account_holdings(
         if account.currency == primary_currency:
             balance_primary: Optional[float] = None
         else:
-            converted = await convert_or_none(
+            converted, _ = await convert_or_none(
                 session, Decimal(str(balance)), account.currency, primary_currency
             )
             balance_primary = float(converted) if converted is not None else None

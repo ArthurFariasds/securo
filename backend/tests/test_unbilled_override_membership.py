@@ -60,6 +60,7 @@ async def _bill_total(session, workspace, account, window) -> float:
     summary = await get_account_summary(
         session, account.id, workspace.id, window[0], window[1], None, True,
     )
+    assert summary is not None
     return summary["projected_expenses"]
 
 

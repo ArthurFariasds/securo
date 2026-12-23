@@ -392,14 +392,15 @@ async def get_summary(
     # card's bill nets it against the purchases, so the dashboard does too:
     # it lowers expenses instead of passing as income, and the month's
     # expenses match the sum of the cards' bills.
-    account_types = dict(
-        (await session.execute(
+    account_types = {
+        account_id: account_type
+        for account_id, account_type in (await session.execute(
             select(Account.id, Account.type).where(
                 Account.workspace_id == workspace_id,
                 Account.type.in_(("investment", "credit_card")),
             )
         )).all()
-    )
+    }
     investment_account_ids = {i for i, t in account_types.items() if t == "investment"}
     card_account_ids = {i for i, t in account_types.items() if t == "credit_card"}
 
@@ -796,15 +797,16 @@ async def get_summary(
         projected_balance_primary=round(projected_balance_primary, 2),
         balance_date=cutoff.isoformat(),
         monthly_income=real_monthly_income,
-        # Card refunds are netted out of expenses; a month they outweigh
-        # spends nothing rather than a negative amount.
-        monthly_expenses=max(real_monthly_expenses, 0.0),
+        # Signed, not abs(): card refunds and negative exact shares are
+        # netted out of expenses, and a month they outweigh shows the net
+        # amount below zero, as the card's bill does.
+        monthly_expenses=real_monthly_expenses,
         monthly_income_primary=round(monthly_income_primary, 2),
-        monthly_expenses_primary=round(max(monthly_expenses_primary, 0.0), 2),
+        monthly_expenses_primary=round(monthly_expenses_primary, 2),
         projected_income=projected_monthly_income,
-        projected_expenses=max(projected_monthly_expenses, 0.0),
+        projected_expenses=projected_monthly_expenses,
         projected_income_primary=round(projected_income_primary, 2),
-        projected_expenses_primary=round(max(projected_expenses_primary, 0.0), 2),
+        projected_expenses_primary=round(projected_expenses_primary, 2),
         accounts_count=accounts_count,
         pending_categorization=pending_categorization,
         pending_categorization_amount=pending_categorization_amount,

@@ -573,6 +573,17 @@ async def test_spending_and_trend_keep_closed_account_history(
     fees = next((s for s in spending if s.category_id == str(cat.id)), None)
     assert fees is not None and fees.total == pytest.approx(60.0)
 
+    # get_monthly_trend groups with Postgres' to_char; SQLite needs a
+    # stand-in, registered here so the test does not depend on another
+    # test having registered it on the shared connection first.
+    def _install_to_char(dbapi_conn):
+        dbapi_conn.create_function(
+            "to_char", 2, lambda value, _fmt: None if value is None else str(value)[:7]
+        )
+
+    raw = await session.connection()
+    await raw.run_sync(lambda conn: _install_to_char(conn.connection.dbapi_connection))
+
     trend = await get_monthly_trend(session, test_workspace.id, test_user.id, months=1)
     assert sum(point.expenses for point in trend) == pytest.approx(60.0)
 

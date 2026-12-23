@@ -156,6 +156,7 @@ async def test_the_bill_forecast_counts_the_projected_parcels(session, test_user
     listed = await projections_for_window(session, card, date(2026, 11, 1), date(2026, 11, 30), None)
 
     assert [p.installment_number for p in listed] == [3]
+    assert summary is not None
     assert summary["projected_expenses"] == pytest.approx(578.33)
 
 
